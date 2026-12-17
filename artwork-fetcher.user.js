@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB Artwork Fetcher
 // @namespace    https://github.com/gizeto/artwork-fetcher
-// @version      1.7.0
+// @version      1.8.0
 // @author       gizeto
 // @homepageURL  https://github.com/gizeto/artwork-fetcher
 // @supportURL   https://github.com/gizeto/artwork-fetcher/issues
@@ -603,17 +603,18 @@
     }
     return config;
   }
-  function cropPlan(width, height, config) {
+  function cropPlan(width, height, config, position = 0.5) {
     const { ratioWidth, ratioHeight, minWidth, minHeight, maxWidth, maxHeight } = config;
     const scale = Math.min(width / ratioWidth, height / ratioHeight);
-    const cropWidth = scale * ratioWidth;
-    const cropHeight = scale * ratioHeight;
+    const cropWidth = Math.min(width, height * ratioWidth / ratioHeight);
+    const cropHeight = Math.min(height, width * ratioHeight / ratioWidth);
     const unit = Math.floor(Math.min(scale, maxWidth / ratioWidth, maxHeight / ratioHeight));
     const outputWidth = unit * ratioWidth;
     const outputHeight = unit * ratioHeight;
     return {
-      x: (width - cropWidth) / 2,
-      y: (height - cropHeight) / 2,
+      position,
+      x: (width - cropWidth) * position,
+      y: (height - cropHeight) * position,
       cropWidth,
       cropHeight,
       width: outputWidth,
@@ -699,6 +700,20 @@
       throw new Error('Cannot decode source image. The response may not be an image, or its format may be unsupported by your browser.');
     }
   }
+  async function encodeJPEG(image, crop) {
+    const canvas = root.document.createElement('canvas');
+    canvas.width = crop.width;
+    canvas.height = crop.height;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(image, crop.x, crop.y, crop.cropWidth, crop.cropHeight, 0, 0, crop.width, crop.height);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.9));
+    if (!blob || blob.type !== 'image/jpeg') throw new Error('JPEG conversion failed.');
+    return blob;
+  }
   async function prepare(asset, config, signal, download = (url, signal) => crossRequest(url, { blob: true, signal })) {
     let best, lastError;
     for (const url of asset.variants) {
@@ -726,17 +741,7 @@
     try {
       const crop = cropPlan(best.width, best.height, config);
       if (!crop.valid) throw new Error(`Source ${best.width}×${best.height} is too small after cropping (minimum ${config.minWidth}×${config.minHeight}).`);
-      const canvas = root.document.createElement('canvas');
-      canvas.width = crop.width;
-      canvas.height = crop.height;
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#fff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(best.image, crop.x, crop.y, crop.cropWidth, crop.cropHeight, 0, 0, crop.width, crop.height);
-      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.9));
-      if (!blob || blob.type !== 'image/jpeg') throw new Error('JPEG conversion failed.');
+      const blob = await encodeJPEG(best.image, crop);
       return { blob, crop, sourceWidth: best.width, sourceHeight: best.height, original: best.original, sourceURL: best.url };
     } finally { best.close(); }
   }
@@ -807,7 +812,13 @@
     .viewer-stage { flex:1; min-height:0; overflow:auto; display:flex; align-items:center; justify-content:center; }
     .viewer-stage img { width:auto; height:auto; max-width:100%; max-height:100%; flex-shrink:0; object-fit:contain; }
     .viewer-stage.actual-size { display:block; } .viewer-stage.actual-size img { max-width:none; max-height:none; margin:auto; }
-    .viewer-controls { display:flex; justify-content:center; flex-shrink:0; padding-top:12px; }
+    .viewer-controls { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:12px; flex-shrink:0; padding-top:12px; }
+    .crop-stage { container-type:size; }
+    .crop-frame { position:relative; overflow:hidden; touch-action:none; user-select:none; }
+    .crop-frame img { width:100%; pointer-events:none; }
+    .crop-box { position:absolute; top:0; left:0; width:100%; height:100%; outline:2px solid white; outline-offset:-2px; box-shadow:0 0 0 100vmax #000a; }
+    .viewer-controls input[type=range] { width:min(45vw,320px); padding:0; cursor:pointer; }
+    @media (max-width:600px) { .viewer-controls label { flex-basis:100%; justify-content:center; } }
     button:focus-visible { outline:2px solid #69d5fb; outline-offset:3px; }
     .error { color:#ffc5b8; } .status { white-space:pre-wrap; } .status:empty { display:none; }
   `;
@@ -824,7 +835,7 @@
       this.prepare = deps.prepare || ((asset, config, signal) => prepare(asset, config, signal, (url, active) => this.download(url, active)));
       this.waf = deps.waf || waf;
       this.kind = 'backdrop';
-      this.urls = [];
+      this.urls = new Set();
       this.jobs = [];
       this.busy = false;
       this.host = element('div', null, { id: 'tmdb-artwork' });
@@ -945,7 +956,7 @@
       this.closeImage(false);
       this.controller?.abort();
       this.urls.forEach(url => root.URL.revokeObjectURL(url));
-      this.urls = [];
+      this.urls.clear();
       for (const job of this.jobs) {
         root.clearTimeout(job.timer);
         root.clearTimeout(job.attentionTimer);
@@ -1344,16 +1355,30 @@
         try { prepared = await entry.prepared; checkCancelled(signal); }
         catch (error) { previews.delete(key); throw error; }
         this.addArtworkSource(card, source);
-        const url = root.URL.createObjectURL(prepared.blob); this.urls.push(url);
         const block = element('div');
         const title = asset.title || this.target.title;
-        const img = element('img', null, { src: url, alt: title, width: prepared.crop.width, height: prepared.crop.height });
-        const enlarge = button(null, () => this.showImage(url, title, prepared.crop, enlarge));
+        const img = element('img', null, { alt: title, width: prepared.crop.width, height: prepared.crop.height });
+        const enlarge = button(null, () => this.showImage(img.src, title, prepared.crop, enlarge));
         enlarge.className = 'artwork-image' + (config.kind === 'poster' ? ' poster' : '');
         enlarge.setAttribute('aria-label', `Enlarge ${title}`); enlarge.title = 'Enlarge image';
         enlarge.append(img, element('span', '⤢', { class: 'enlarge-icon', 'aria-hidden': 'true' }));
-        block.append(element('p', title), enlarge,
-          element('p', `${prepared.sourceWidth}×${prepared.sourceHeight} → JPEG ${prepared.crop.width}×${prepared.crop.height} · ${(prepared.blob.size / 1024).toFixed(0)} KB`));
+        const size = element('p');
+        const name = filename(this.target, config.kind);
+        const save = element('a', 'Save JPEG', { download: name, class: 'save-jpeg' });
+        const update = (crop, blob) => {
+          const url = root.URL.createObjectURL(blob);
+          if (this.urls.delete(img.src)) root.URL.revokeObjectURL(img.src);
+          this.urls.add(url);
+          prepared.crop = crop; prepared.blob = blob;
+          img.src = save.href = url;
+          size.textContent = `${prepared.sourceWidth}×${prepared.sourceHeight} → JPEG ${crop.width}×${crop.height} · ${(blob.size / 1024).toFixed(0)} KB`;
+        };
+        update(prepared.crop, prepared.blob);
+        block.append(element('p', title), enlarge, size);
+        if (prepared.crop.cropWidth < prepared.sourceWidth || prepared.crop.cropHeight < prepared.sourceHeight) {
+          const adjust = button('Adjust crop', () => this.adjustCrop(prepared, config, title, adjust, update));
+          block.append(adjust);
+        }
         if (config.kind === 'poster' && prepared.sourceWidth >= prepared.sourceHeight) {
           block.append(element('p', 'This provider artwork is landscape. The poster crop removes the sides; check that titles and faces remain intact.', { class: 'error' }));
         }
@@ -1364,28 +1389,43 @@
           for (const [value, text] of [['xx-XX', 'No language'], ['en-US', 'English'], ['en-GB', 'English (UK)'], ['pl-PL', 'Polish'], ['de-DE', 'German'], ['fr-FR', 'French'], ['es-ES', 'Spanish'], ['it-IT', 'Italian'], ['ja-JP', 'Japanese']]) list.append(element('option', text, { value }));
           this.panel.append(list);
         }
-        const name = filename(this.target, config.kind);
         const footer = element('div', null, { class: 'artwork-footer' });
         const row = element('div', null, { class: 'artwork-actions' });
-        const save = element('a', 'Save JPEG', { href: url, download: name, class: 'save-jpeg' });
-        const original = originalLink(name, prepared); this.urls.push(original.href);
+        const original = originalLink(name, prepared); this.urls.add(original.href);
         const upload = button('Upload this image', () => this.upload(prepared, name, language.value, config, block, upload));
         row.append(upload, save, original); footer.append(label, row); block.append(footer); card.append(block);
       }
       if (!card.querySelector('.artwork-image')) card.remove();
     }
-    showImage(url, title, dimensions, trigger) {
-      if (this.busy) return;
+    openViewer(label, title, trigger) {
       this.closeImage(false);
       this.imageTrigger = trigger;
-      this.viewer = element('div', null, { class: 'image-viewer', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Image preview · ${title}` });
+      this.viewer = element('div', null, { class: 'image-viewer', role: 'dialog', 'aria-modal': 'true', 'aria-label': `${label} · ${title}` });
       const header = element('div', null, { class: 'dialog-header' });
       const close = button('×', () => this.closeImage());
-      close.className = 'icon-button close'; close.setAttribute('aria-label', 'Close image preview'); close.title = 'Close image preview';
+      close.className = 'icon-button close'; close.title = 'Close ' + label.toLowerCase(); close.setAttribute('aria-label', close.title);
       header.append(element('h2', title), close);
-      const stage = element('div', null, { class: 'viewer-stage', tabindex: '0', 'aria-label': 'Image preview; scroll to inspect at 100%' });
-      const img = element('img', null, { src: url, alt: title, width: dimensions.width, height: dimensions.height });
-      stage.append(img);
+      const stage = element('div', null, { class: 'viewer-stage' });
+      const controls = element('div', null, { class: 'viewer-controls' });
+      this.viewer.append(header, stage, controls);
+      this.viewer.addEventListener('click', event => { if (event.target === stage || event.target === this.viewer) this.closeImage(); });
+      this.viewer.addEventListener('keydown', event => {
+        if (event.key === 'Escape') { event.preventDefault(); this.closeImage(); }
+        if (event.key === 'Tab') {
+          const items = [...this.viewer.querySelectorAll('button:enabled,input:enabled,[tabindex="0"]')];
+          const index = items.indexOf(this.shadow.activeElement);
+          event.preventDefault(); items[(index + (event.shiftKey ? -1 : 1) + items.length) % items.length].focus();
+        }
+      });
+      this.panel.inert = true; this.panel.setAttribute('aria-hidden', 'true');
+      this.overlay.append(this.viewer); close.focus({ preventScroll: true });
+      return { stage, controls, close };
+    }
+    showImage(url, title, dimensions, trigger) {
+      if (this.busy) return;
+      const { stage, controls } = this.openViewer('Image preview', title, trigger);
+      stage.tabIndex = 0; stage.setAttribute('aria-label', 'Image preview; scroll to inspect at 100%');
+      stage.append(element('img', null, { src: url, alt: title, width: dimensions.width, height: dimensions.height }));
       const zoom = button('View at 100%', () => {
         const actual = stage.classList.toggle('actual-size');
         zoom.textContent = actual ? 'Fit to screen' : 'View at 100%';
@@ -1393,19 +1433,69 @@
         stage.scrollTop = 0; stage.scrollLeft = 0;
       });
       zoom.setAttribute('aria-pressed', 'false');
-      const controls = element('div', null, { class: 'viewer-controls' }); controls.append(zoom);
-      this.viewer.append(header, stage, controls);
-      this.viewer.addEventListener('click', event => { if (event.target === stage || event.target === this.viewer) this.closeImage(); });
-      this.viewer.addEventListener('keydown', event => {
-        if (event.key === 'Escape') { event.preventDefault(); this.closeImage(); }
-        if (event.key === 'Tab') {
-          const controls = [close, stage, zoom];
-          const index = controls.indexOf(this.shadow.activeElement);
-          event.preventDefault(); controls[(index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length].focus();
+      controls.append(zoom);
+    }
+    async adjustCrop(prepared, config, title, trigger, update) {
+      if (this.busy) return;
+      const { stage, controls, close } = this.openViewer('Crop editor', title, trigger);
+      const status = element('p', 'Loading original…', { role: 'status', class: 'status' });
+      controls.append(status);
+      let source;
+      try { source = await this.decode(prepared.original); }
+      catch (error) { status.textContent = error.message; return; }
+      source.close();
+      if (!stage.isConnected) return;
+      status.textContent = '';
+      const { image, width, height } = source;
+      const { crop } = prepared;
+      // The largest fixed-ratio crop can move along only one axis.
+      const horizontal = crop.cropWidth < width;
+      const travel = 1 - (horizontal ? crop.cropWidth / width : crop.cropHeight / height);
+      stage.classList.add('crop-stage');
+      const frame = element('div', null, { class: 'crop-frame', title: 'Drag to move the crop' });
+      frame.style.width = `min(100%, ${100 * width / height}cqh, ${width}px)`;
+      frame.style.cursor = horizontal ? 'ew-resize' : 'ns-resize';
+      const box = element('div', null, { class: 'crop-box' });
+      box.style[horizontal ? 'width' : 'height'] = `${100 * (1 - travel)}%`;
+      image.alt = title;
+      frame.append(image, box); stage.append(frame);
+      const slider = element('input', null, { type: 'range', min: 0, max: 100, step: 'any', value: crop.position * 100, 'aria-label': 'Crop position' });
+      const label = element('label', horizontal ? 'Left' : 'Top');
+      label.append(slider, horizontal ? 'Right' : 'Bottom');
+      const move = () => { box.style[horizontal ? 'left' : 'top'] = `${slider.valueAsNumber * travel}%`; };
+      slider.addEventListener('input', move); move();
+      const center = button('Center', () => { slider.value = 50; move(); });
+      const coordinate = event => horizontal ? event.clientX : event.clientY;
+      let start;
+      frame.addEventListener('pointerdown', event => {
+        if (!event.isPrimary || event.button !== 0 || slider.disabled) return;
+        event.preventDefault();
+        slider.focus({ preventScroll: true });
+        frame.setPointerCapture(event.pointerId);
+        start = { pixel: coordinate(event), position: slider.valueAsNumber };
+      });
+      frame.addEventListener('pointermove', event => {
+        if (!event.isPrimary || !frame.hasPointerCapture(event.pointerId) || slider.disabled) return;
+        const distance = travel * (horizontal ? frame.clientWidth : frame.clientHeight);
+        slider.value = start.position + 100 * (coordinate(event) - start.pixel) / distance;
+        move();
+      });
+      const apply = button('Apply crop', async () => {
+        const next = cropPlan(width, height, config, slider.valueAsNumber / 100);
+        close.focus();
+        slider.disabled = center.disabled = apply.disabled = true;
+        status.textContent = 'Preparing JPEG…';
+        try {
+          const blob = await encodeJPEG(image, next);
+          if (!stage.isConnected) return;
+          update(next, blob);
+          this.closeImage();
+        } catch (error) {
+          status.textContent = error.message;
+          slider.disabled = center.disabled = apply.disabled = false;
         }
       });
-      this.panel.inert = true; this.panel.setAttribute('aria-hidden', 'true');
-      this.overlay.append(this.viewer); close.focus({ preventScroll: true });
+      controls.append(label, center, apply);
     }
     closeImage(restoreFocus = true) {
       if (!this.viewer) return;

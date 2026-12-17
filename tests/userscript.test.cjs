@@ -350,7 +350,7 @@ function mockApp(t, customRequest) {
   };
   const target = api.targetFromPage(w.document, w.location.href);
   const app = new api.App(target, { request, waf: async () => {}, cross: async () => JSON.stringify(JSON.parse(fixture('justwatch.json'))),
-    prepare: async asset => ({ blob: new w.Blob(['jpeg'], { type: 'image/jpeg' }), crop: { width: 2000, height: 3000 },
+    prepare: async asset => ({ blob: new w.Blob(['jpeg'], { type: 'image/jpeg' }), crop: { width: 2000, height: 3000, cropWidth: 2000, cropHeight: 3000 },
       original: new w.Blob(['source'], { type: 'image/avif' }), sourceURL: asset.url, sourceWidth: 2000, sourceHeight: 3000 }) });
   t.after(() => app.cleanup());
   app.shell('Test'); app.kind = 'poster';
@@ -378,6 +378,7 @@ test('Save original keeps the chosen source bytes and format separate from the p
   assert.equal(objectURLs.get(original.href), prepared.original);
   assert.equal(objectURLs.get(jpeg.href), prepared.blob);
   assert.equal(jpeg.href, app.results.querySelector('img').src);
+  assert.doesNotMatch(app.results.textContent, /Adjust crop/, 'an exact ratio has no movable crop');
   assert.equal(calls.length, 0);
   app.close.click(); assert.equal(objectURLs.size, 0);
 });
@@ -395,6 +396,97 @@ test('original downloads fall back to the selected URL and avoid opening active 
     assert.equal(objectURLs.get(link.href).type, 'application/octet-stream');
     assert.equal(await objectURLs.get(link.href).text(), 'source');
   }
+});
+
+async function cropPreview(t, width, height) {
+  const env = mockApp(t);
+  const { app, api, w } = env;
+  const prepare = app.prepare;
+  app.prepare = async (asset, config) => ({ ...await prepare(asset), sourceWidth: width, sourceHeight: height,
+    crop: api.cropPlan(width, height, config) });
+  const upload = await addPreview(env);
+  const original = app.results.querySelector('.save-original');
+  const jpeg = app.results.querySelector('.save-jpeg');
+  const image = new w.Image(), draws = [];
+  app.decode = async blob => {
+    assert.equal(blob, env.objectURLs.get(original.href));
+    return { image, width, height, close() {} };
+  };
+  w.HTMLCanvasElement.prototype.getContext = () => ({ fillRect() {}, drawImage(...args) { draws.push(args); } });
+  w.HTMLCanvasElement.prototype.toBlob = callback => callback(new w.Blob([new Uint8Array(2048)], { type: 'image/jpeg' }));
+  const button = text => [...app.shadow.querySelectorAll('button')].find(b => b.textContent === text);
+  const edit = async () => {
+    button('Adjust crop').click(); await tick();
+    return app.viewer.querySelector('[aria-label="Crop position"]');
+  };
+  return { ...env, image, draws, upload, original, jpeg, button, edit };
+}
+
+test('dragging a poster crop updates the preview, JPEG download and confirmed upload together', async t => {
+  const { app, w, image, draws, upload, original, jpeg, objectURLs, calls, button, edit } = await cropPreview(t, 1600, 1200);
+  const before = jpeg.getAttribute('href'), source = original.href;
+  const slider = await edit();
+  const frame = app.viewer.querySelector('.crop-frame');
+  const box = frame.querySelector('.crop-box');
+  assert.equal(slider.value, '50'); assert.equal(box.style.left, '25%');
+  Object.defineProperty(frame, 'clientWidth', { value: 400 });
+  frame.setPointerCapture = id => { frame.hasPointerCapture = pointer => pointer === id; };
+  for (const [type, clientX] of [['pointerdown', 200], ['pointermove', 500]]) {
+    const event = Object.assign(new w.MouseEvent(type, { clientX, cancelable: true }), { isPrimary: true, pointerId: 1 });
+    frame.dispatchEvent(event);
+    if (type === 'pointerdown') assert.equal(event.defaultPrevented, true);
+  }
+  assert.equal(app.shadow.activeElement, slider, 'dragging keeps keyboard shortcuts inside the editor');
+  assert.equal(slider.value, '100'); assert.equal(box.style.left, '50%');
+  assert.equal(jpeg.getAttribute('href'), before); assert.equal(draws.length, 0);
+  button('Apply crop').click(); await tick();
+  assert.deepEqual(draws, [[image, 800, 0, 800, 1200, 0, 0, 800, 1200]]);
+  assert.equal(app.viewer, null); assert.equal(app.shadow.activeElement, button('Adjust crop'));
+  assert.equal(objectURLs.has(before), false);
+  assert.equal(original.href, source); assert.equal(objectURLs.size, 2);
+  assert.equal(app.results.querySelector('img').src, jpeg.href);
+  assert.match(app.results.textContent, /JPEG 800×1200 · 2 KB/);
+  app.results.querySelector('.artwork-image').click();
+  assert.equal(app.viewer.querySelector('img').src, jpeg.href); app.closeImage();
+  assert.equal(calls.length, 0);
+  upload.click(); await tick(); await tick();
+  const file = calls.find(call => call.url === '/image').body.get('upload_files');
+  assert.equal(file.name, jpeg.download); assert.equal(file.size, objectURLs.get(jpeg.href).size);
+  app.close.click(); assert.equal(objectURLs.size, 0);
+});
+
+test('vertical crop positions persist on reopen and cancelling a reset preserves the last JPEG', async t => {
+  const { app, w, draws, image, jpeg, button, edit } = await cropPreview(t, 800, 2400);
+  const slider = await edit();
+  slider.value = 0; slider.dispatchEvent(new w.Event('input'));
+  assert.equal(app.viewer.querySelector('.crop-box').style.top, '0%');
+  button('Apply crop').click(); await tick();
+  assert.deepEqual(draws, [[image, 0, 0, 800, 1200, 0, 0, 800, 1200]]);
+  const saved = jpeg.getAttribute('href');
+  const reopened = await edit();
+  assert.equal(reopened.value, '0');
+  button('Center').click(); assert.equal(reopened.value, '50');
+  assert.equal(app.viewer.querySelector('.crop-box').style.top, '25%');
+  reopened.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(app.viewer, null); assert.equal(jpeg.href, saved); assert.equal(draws.length, 1);
+});
+
+test('a failed or cancelled crop never replaces a usable JPEG or revives a closed viewer', async t => {
+  const { app, w, jpeg, objectURLs, calls, button, edit } = await cropPreview(t, 1600, 1200);
+  let finish;
+  w.HTMLCanvasElement.prototype.toBlob = callback => { finish = callback; };
+  const before = jpeg.getAttribute('href');
+  const slider = await edit();
+  slider.value = 0;
+  button('Apply crop').click(); assert.equal(slider.disabled, true);
+  finish(null); await tick();
+  assert.match(app.viewer.textContent, /JPEG conversion failed/);
+  assert.equal(slider.disabled, false); assert.equal(jpeg.getAttribute('href'), before);
+  button('Apply crop').click();
+  app.viewer.querySelector('[aria-label="Close crop editor"]').click();
+  finish(new w.Blob(['late'], { type: 'image/jpeg' })); await tick();
+  assert.equal(app.viewer, null); assert.equal(jpeg.href, before);
+  assert.equal(objectURLs.size, 2); assert.equal(calls.length, 0);
 });
 
 test('image viewer supports detail inspection, keyboard navigation, dismissal and focus restoration without uploading', async t => {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB Artwork Fetcher
 // @namespace    https://github.com/gizeto/artwork-fetcher
-// @version      1.9.0
+// @version      1.9.1
 // @author       gizeto
 // @homepageURL  https://github.com/gizeto/artwork-fetcher
 // @supportURL   https://github.com/gizeto/artwork-fetcher/issues
@@ -868,8 +868,13 @@
     .artwork-grid { grid-template-columns:repeat(auto-fill,minmax(min(270px,100%),1fr)); align-items:start; }
     .card { padding:14px; border:1px solid #426279; border-radius:8px; overflow:hidden; }
     .panel:has(.artwork-grid) { padding-bottom:12px; }
-    .artwork-grid .card { padding-block:10px; }
+    .artwork-grid .card { padding-block:10px; container-type:inline-size; }
     .artwork-grid p { margin:6px 0; }
+    .artwork-size { font-size:min(13px,4.5cqi); white-space:nowrap; }
+    @container (max-width:260px) {
+      .artwork-size { font-size:min(13px,5.1cqi); }
+      .artwork-size span { display:none; }
+    }
     .artwork-sources { display:flex; flex-wrap:wrap; gap:4px 12px; }
     .artwork-provider-name, .artwork-sources a { white-space:nowrap; }
     .artwork-footer { display:grid; gap:8px; margin-top:8px; padding-top:8px; border-top:1px solid #426279; }
@@ -1465,7 +1470,8 @@
         enlarge.setAttribute('aria-label', `Enlarge ${title}`); enlarge.title = 'Enlarge image';
         enlarge.append(img, element('span', '⤢', { class: 'enlarge-icon', 'aria-hidden': 'true' }));
         preview.append(enlarge);
-        const size = element('p');
+        const size = element('p', null, { class: 'artwork-size' });
+        const sourceSize = `${prepared.sourceWidth}×${prepared.sourceHeight}`;
         const name = filename(this.target, config.kind);
         const save = withIcon(element('a', null, { download: name, class: 'save-jpeg' }),
           'Save JPEG', 'M12 3v12 M7 10l5 5 5-5 M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4');
@@ -1476,7 +1482,10 @@
           prepared.crop = crop; prepared.blob = blob;
           img.width = crop.width; img.height = crop.height;
           img.src = save.href = url;
-          size.textContent = `${prepared.sourceWidth}×${prepared.sourceHeight} → JPEG ${crop.width}×${crop.height} · ${(blob.size / 1024).toFixed(0)} KB`;
+          const outputSize = `${crop.width}×${crop.height}`;
+          const details = `${outputSize} · ${(blob.size / 1024).toFixed(0)} KB`;
+          if (sourceSize === outputSize) size.textContent = `JPEG ${details}`;
+          else size.replaceChildren(`${sourceSize} → `, element('span', 'JPEG '), details);
         };
         update(prepared.crop, prepared.blob);
         block.append(element('p', title), preview, size);

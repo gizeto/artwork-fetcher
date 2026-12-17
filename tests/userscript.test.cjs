@@ -397,6 +397,16 @@ test('Save original keeps the chosen source bytes and format separate from the p
   app.close.click(); assert.equal(objectURLs.size, 0);
 });
 
+test('the size row shows matching dimensions once and keeps the full JPEG file size', async t => {
+  const env = mockApp(t);
+  const { app, w } = env;
+  const prepare = app.prepare;
+  app.prepare = async (...args) => ({ ...await prepare(...args),
+    blob: new w.Blob([new Uint8Array(1430 * 1024)], { type: 'image/jpeg' }) });
+  await addPreview(env);
+  assert.equal(app.results.querySelector('.artwork-size').textContent, 'JPEG 2000×3000 · 1430 KB');
+});
+
 test('original downloads fall back to the selected URL and avoid opening active content', async t => {
   for (const [type, extension] of [['application/octet-stream', 'png'], ['image/svg+xml', 'svg']]) {
     const env = mockApp(t);
@@ -477,6 +487,8 @@ test('dragging a poster crop updates the preview, JPEG download and confirmed up
 test('resizing an exact-ratio poster allows two-axis movement and persists the applied size', async t => {
   const { app, image, draws, original, edit, button, drag } = await cropPreview(t, 1000, 1500);
   const source = original.href;
+  const size = app.results.querySelector('.artwork-size');
+  assert.equal(size.textContent, 'JPEG 1000×1500 · 0 KB');
   await edit();
   const box = app.viewer.querySelector('.crop-box');
   assert.equal(box.querySelectorAll('.crop-handle').length, 4);
@@ -486,6 +498,7 @@ test('resizing an exact-ratio poster allows two-axis movement and persists the a
   drag(box, -25, -50);
   button('Apply crop').click(); await tick();
   assert.deepEqual(draws, [[image, 100, 100, 800, 1200, 0, 0, 800, 1200]]);
+  assert.equal(size.textContent, '1000×1500 → JPEG 800×1200 · 2 KB');
   assert.equal(original.href, source);
   const preview = app.results.querySelector('.artwork-image img');
   assert.equal(preview.width, 800); assert.equal(preview.height, 1200);

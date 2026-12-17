@@ -23,6 +23,8 @@ Supports movies and whole TV series. No API key or backend required.
   **Send artwork to TMDB**. Google consent/challenges use **Open Google to resolve**.
 - Review the JPEG, crop, and language, then **Upload this image** or **Save JPEG**.
   Images are center-cropped to 16:9 or 2:3 within TMDB's limits, without enlarging.
+  **Save original** downloads the source file at its original size and in its
+  original format, before cropping or resizing.
   Identical artwork URLs share one preview, with links to each source region.
 - Click an image to open a full-screen preview; **View at 100%** lets you inspect
   details by scrolling. **Escape** or **×** closes the preview.

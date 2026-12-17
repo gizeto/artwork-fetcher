@@ -20,7 +20,8 @@ function environment(t, html = '', url = 'https://www.themoviedb.org/movie/99000
   w.GM_addValueChangeListener = () => 1;
   w.GM_removeValueChangeListener = () => {};
   w.GM_openInTab = () => ({ close() {} });
-  w.URL.createObjectURL = blob => { const key = 'blob:test-' + objectURLs.size; objectURLs.set(key, blob); return key; };
+  let nextURL = 0;
+  w.URL.createObjectURL = blob => { const key = 'blob:test-' + nextURL++; objectURLs.set(key, blob); return key; };
   w.URL.revokeObjectURL = key => objectURLs.delete(key);
   w.eval(source);
   return { w, api: w.module.exports, stored, objectURLs, doc: html => new w.DOMParser().parseFromString(html, 'text/html') };
@@ -349,7 +350,8 @@ function mockApp(t, customRequest) {
   };
   const target = api.targetFromPage(w.document, w.location.href);
   const app = new api.App(target, { request, waf: async () => {}, cross: async () => JSON.stringify(JSON.parse(fixture('justwatch.json'))),
-    prepare: async () => ({ blob: new w.Blob(['jpeg'], { type: 'image/jpeg' }), crop: { width: 2000, height: 3000 }, sourceWidth: 2000, sourceHeight: 3000 }) });
+    prepare: async asset => ({ blob: new w.Blob(['jpeg'], { type: 'image/jpeg' }), crop: { width: 2000, height: 3000 },
+      original: new w.Blob(['source'], { type: 'image/avif' }), sourceURL: asset.url, sourceWidth: 2000, sourceHeight: 3000 }) });
   t.after(() => app.cleanup());
   app.shell('Test'); app.kind = 'poster';
   app.results = w.document.createElement('div'); app.status = w.document.createElement('p'); app.panel.append(app.results, app.status);
@@ -363,6 +365,37 @@ async function addPreview(env) {
   await app.addAssets([{ title: 'Test image', url: 'https://m.media-amazon.com/test.jpg', variants: [] }], {}, card, config, app.controller.signal);
   return [...card.querySelectorAll('button')].find(b => b.textContent === 'Upload this image');
 }
+
+test('Save original keeps the chosen source bytes and format separate from the preview JPEG', async t => {
+  const env = mockApp(t);
+  const { app, calls, objectURLs } = env;
+  const prepared = await app.prepare({ url: 'https://example.test/variant.jpg' });
+  app.prepare = async () => prepared;
+  await addPreview(env);
+  const original = app.results.querySelector('.save-original');
+  const jpeg = app.results.querySelector('.save-jpeg');
+  assert.equal(original.download, jpeg.download.replace(/\.jpg$/, '_original.avif'));
+  assert.equal(objectURLs.get(original.href), prepared.original);
+  assert.equal(objectURLs.get(jpeg.href), prepared.blob);
+  assert.equal(jpeg.href, app.results.querySelector('img').src);
+  assert.equal(calls.length, 0);
+  app.close.click(); assert.equal(objectURLs.size, 0);
+});
+
+test('original downloads fall back to the selected URL and avoid opening active content', async t => {
+  for (const [type, extension] of [['application/octet-stream', 'png'], ['image/svg+xml', 'svg']]) {
+    const env = mockApp(t);
+    const { app, objectURLs } = env;
+    const original = new Blob(['source'], { type });
+    const prepare = app.prepare;
+    app.prepare = async asset => ({ ...await prepare(asset), original, sourceURL: 'https://example.test/variant.PNG?size=large' });
+    await addPreview(env);
+    const link = app.results.querySelector('.save-original');
+    assert.ok(link.download.endsWith('_original.' + extension));
+    assert.equal(objectURLs.get(link.href).type, 'application/octet-stream');
+    assert.equal(await objectURLs.get(link.href).text(), 'source');
+  }
+});
 
 test('image viewer supports detail inspection, keyboard navigation, dismissal and focus restoration without uploading', async t => {
   const env = mockApp(t);
@@ -393,7 +426,7 @@ test('image viewer supports detail inspection, keyboard navigation, dismissal an
   zoom.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   assert.equal(app.viewer, null); assert.equal(app.panel.inert, false);
   assert.equal(app.panel.hasAttribute('aria-hidden'), false); assert.equal(app.shadow.activeElement, trigger);
-  assert.equal(objectURLs.size, 1, 'closing the viewer keeps the card JPEG usable');
+  assert.equal(objectURLs.size, 2, 'closing the viewer keeps both downloads usable');
   trigger.click(); app.viewer.querySelector('.viewer-stage').click(); assert.equal(app.viewer, null);
   trigger.click(); app.viewer.querySelector('[aria-label="Close image preview"]').click(); assert.equal(app.viewer, null);
   trigger.click(); app.cleanup();
@@ -523,11 +556,11 @@ test('identical artwork URLs across Amazon regions prepare once and share one ca
   assert.equal(app.results.querySelectorAll('.artwork-image').length, 1);
   assert.deepEqual([...app.results.querySelectorAll('.artwork-sources a')].map(a => a.href), title.sources.map(s => s.url));
   assert.equal(app.results.querySelectorAll('.artwork-footer').length, 1);
-  assert.equal(objectURLs.size, 1); assert.equal(calls.filter(c => c.body).length, 0);
+  assert.equal(objectURLs.size, 2); assert.equal(calls.filter(c => c.body).length, 0);
   app.back(); await app.fetchTitle(title, 'poster');
   assert.equal(prepared.length, 2, 'a new preview restores its own image and controls');
   assert.equal(app.results.querySelectorAll('.artwork-image').length, 1);
-  assert.equal(objectURLs.size, 1, 'previous preview URLs are released');
+  assert.equal(objectURLs.size, 2, 'previous preview URLs are released');
 });
 
 test('overlapping source responses share preparation while distinct URLs and artwork kinds remain separate', async t => {
@@ -607,7 +640,8 @@ test('Disney+ reuses both artwork kinds and source helpers return native artwork
   // The receiving TMDB tab must accept Disney's CDN through the same helper validation as other providers.
   const listeners = new Map(); let prepared;
   const signal = app.newRequest();
-  app.prepare = async asset => { prepared = asset; return { blob: new w.Blob(['jpeg']), crop: { width: 1000, height: 1500 } }; };
+  const prepare = app.prepare;
+  app.prepare = async asset => { prepared = asset; return prepare(asset); };
   w.GM_addValueChangeListener = (jobKey, callback) => { listeners.set(jobKey, callback); return 99; };
   const card = w.document.createElement('div'); app.results.append(card);
   const config = api.uploadConfig(doc(fixture('movie-poster.html')), 'poster', app.target);
@@ -1019,10 +1053,13 @@ test('real JPEG encoding preserves center crop and chooses larger source without
   assert.equal(bytes.subarray(0, 3).toString('hex'), 'ffd8ff'); assert.equal(quality, 0.9);
   const image = await loadImage(bytes); assert.equal(image.width, 2000); assert.equal(image.height, 3000);
   assert.equal(result.sourceWidth, 2400); assert.equal(result.sourceHeight, 3200);
+  assert.equal(result.original, input);
+  assert.equal(result.sourceURL, 'https://m.media-amazon.com/test.jpg');
   assert.equal(objectURLs.size, 0);
   const direct = await api.prepare({ generic: true, url: 'https://example.test/extensionless', variants: ['https://example.test/extensionless'], blob: input }, config, new w.AbortController().signal,
     async () => { throw new Error('The winning download must be reused'); });
   const directBytes = Buffer.from(await direct.blob.arrayBuffer());
+  assert.equal(direct.original, input);
   assert.equal(directBytes.subarray(0, 3).toString('hex'), 'ffd8ff');
   assert.equal((await loadImage(directBytes)).height, 3000); assert.equal(objectURLs.size, 0);
 });

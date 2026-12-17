@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB Artwork Fetcher
 // @namespace    https://github.com/gizeto/artwork-fetcher
-// @version      1.6.1
+// @version      1.7.0
 // @author       gizeto
 // @homepageURL  https://github.com/gizeto/artwork-fetcher
 // @supportURL   https://github.com/gizeto/artwork-fetcher/issues
@@ -704,14 +704,15 @@
     for (const url of asset.variants) {
       if (!(asset.generic ? webURL(url) : isImageURL(url))) continue;
       try {
-        const decoded = await decode(asset.blob && url === asset.url ? asset.blob : await download(url, signal));
+        const original = asset.blob && url === asset.url ? asset.blob : await download(url, signal);
+        const decoded = await decode(original);
         if ((asset.orientation === 'portrait' && decoded.width >= decoded.height) ||
           (asset.orientation === 'landscape' && decoded.width <= decoded.height)) {
           decoded.close(); throw new Error('The source does not provide artwork in the requested orientation.');
         }
         if (!best || decoded.width * decoded.height >= best.width * best.height) {
           best?.close();
-          best = decoded;
+          best = { ...decoded, original, url };
         } else {
           decoded.close();
         }
@@ -736,7 +737,7 @@
       ctx.drawImage(best.image, crop.x, crop.y, crop.cropWidth, crop.cropHeight, 0, 0, crop.width, crop.height);
       const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.9));
       if (!blob || blob.type !== 'image/jpeg') throw new Error('JPEG conversion failed.');
-      return { blob, crop, sourceWidth: best.width, sourceHeight: best.height };
+      return { blob, crop, sourceWidth: best.width, sourceHeight: best.height, original: best.original, sourceURL: best.url };
     } finally { best.close(); }
   }
   function element(tag, text, attrs = {}) {
@@ -751,6 +752,15 @@
     return control;
   }
   function link(text, href) { return element('a', text, { href, target: '_blank', rel: 'noopener noreferrer' }); }
+  function originalLink(name, { original, sourceURL }) {
+    const format = original.type.split(';')[0].replace(/^image\//, '').replace('svg+xml', 'svg');
+    const suffix = new URL(sourceURL).pathname.split('.').pop().toLowerCase();
+    const ext = [format, suffix].find(value => /^(jpe?g|png|webp|avif|gif|bmp|tiff?|svg|heic|heif|jxl)$/.test(value));
+    const download = name.replace(/\.jpg$/, '_original' + (ext ? '.' + ext.replace('jpeg', 'jpg') : ''));
+    // Opening an untrusted SVG or document in a new tab must not run scripts under TMDB's origin.
+    const file = /^image\/(?!svg)/.test(original.type) ? original : original.slice(0, original.size, 'application/octet-stream');
+    return element('a', 'Save original', { href: root.URL.createObjectURL(file), download, class: 'save-original' });
+  }
   const CSS = `
     :host { all: initial; font: 14px/1.5 system-ui,sans-serif; color:#edf4fb; }
     * { box-sizing:border-box; } button,input,select { font:inherit; } button { cursor:pointer; border:0; border-radius:6px; padding:9px 13px; color:#fff; background:#166a94; }
@@ -774,10 +784,10 @@
     .artwork-footer { display:grid; gap:12px; margin-top:12px; padding-top:12px; border-top:1px solid #426279; }
     .artwork-language { display:grid; grid-template-columns:auto minmax(0,1fr); gap:12px; }
     .artwork-language input { width:100%; min-width:0; }
-    .artwork-actions { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:stretch; gap:10px; }
-    .artwork-actions button { padding:9px 10px; border:1px solid transparent; }
-    .save-jpeg { display:flex; align-items:center; justify-content:center; padding:9px 10px; border:1px solid #426279; border-radius:6px; text-decoration:none; }
-    .save-jpeg:hover { background:#19384d; border-color:#69d5fb; }
+    .artwork-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+    .artwork-actions button { grid-column:1/-1; }
+    .artwork-actions a { display:flex; align-items:center; justify-content:center; padding:9px 6px; border:1px solid #426279; border-radius:6px; text-decoration:none; }
+    .artwork-actions a:hover { background:#19384d; border-color:#69d5fb; }
     @media (max-width:420px) { .artwork-actions { grid-template-columns:1fr; } }
     .exact-match { border-color:#648c7d; background:#16332f; } .match-label { display:block; color:#abcabb; font-size:12px; margin:4px 0; }
     details { margin-top:18px; } .google-section { grid-column:1/-1; }
@@ -1357,9 +1367,10 @@
         const name = filename(this.target, config.kind);
         const footer = element('div', null, { class: 'artwork-footer' });
         const row = element('div', null, { class: 'artwork-actions' });
-        const save = link('Save JPEG', url); save.setAttribute('download', name); save.className = 'save-jpeg';
+        const save = element('a', 'Save JPEG', { href: url, download: name, class: 'save-jpeg' });
+        const original = originalLink(name, prepared); this.urls.push(original.href);
         const upload = button('Upload this image', () => this.upload(prepared, name, language.value, config, block, upload));
-        row.append(upload, save); footer.append(label, row); block.append(footer); card.append(block);
+        row.append(upload, save, original); footer.append(label, row); block.append(footer); card.append(block);
       }
       if (!card.querySelector('.artwork-image')) card.remove();
     }

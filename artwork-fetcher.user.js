@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB Artwork Fetcher
 // @namespace    https://github.com/gizeto/artwork-fetcher
-// @version      1.8.0
+// @version      1.9.0
 // @author       gizeto
 // @homepageURL  https://github.com/gizeto/artwork-fetcher
 // @supportURL   https://github.com/gizeto/artwork-fetcher/issues
@@ -603,24 +603,39 @@
     }
     return config;
   }
-  function cropPlan(width, height, config, position = 0.5) {
+  function clamp(value, min, max) { return Math.min(max, Math.max(min, value)); }
+  function cropPlan(width, height, config, { scale, x, y } = {}) {
     const { ratioWidth, ratioHeight, minWidth, minHeight, maxWidth, maxHeight } = config;
-    const scale = Math.min(width / ratioWidth, height / ratioHeight);
-    const cropWidth = Math.min(width, height * ratioWidth / ratioHeight);
-    const cropHeight = Math.min(height, width * ratioHeight / ratioWidth);
+    const minScale = Math.ceil(Math.max(minWidth / ratioWidth, minHeight / ratioHeight));
+    const maxScale = Math.min(width / ratioWidth, height / ratioHeight);
+    scale = clamp(scale ?? maxScale, minScale, maxScale);
+    const cropWidth = Math.min(width, scale * ratioWidth);
+    const cropHeight = Math.min(height, scale * ratioHeight);
     const unit = Math.floor(Math.min(scale, maxWidth / ratioWidth, maxHeight / ratioHeight));
     const outputWidth = unit * ratioWidth;
     const outputHeight = unit * ratioHeight;
     return {
-      position,
-      x: (width - cropWidth) * position,
-      y: (height - cropHeight) * position,
+      scale, minScale, maxScale,
+      x: clamp(x ?? (width - cropWidth) / 2, 0, width - cropWidth),
+      y: clamp(y ?? (height - cropHeight) / 2, 0, height - cropHeight),
       cropWidth,
       cropHeight,
       width: outputWidth,
       height: outputHeight,
       valid: outputWidth >= minWidth && outputHeight >= minHeight,
     };
+  }
+  function resizeCrop(width, height, config, crop, corner, dx, dy) {
+    const { ratioWidth: rw, ratioHeight: rh } = config;
+    const left = corner.includes('w'), top = corner.includes('n');
+    const anchorX = left ? crop.x + crop.cropWidth : crop.x;
+    const anchorY = top ? crop.y + crop.cropHeight : crop.y;
+    const limit = Math.min((left ? anchorX : width - anchorX) / rw, (top ? anchorY : height - anchorY) / rh);
+    // Project the pointer movement onto the diagonal through the opposite corner.
+    const delta = ((left ? -dx : dx) * rw + (top ? -dy : dy) * rh) / (rw * rw + rh * rh);
+    const scale = clamp(crop.scale + delta, crop.minScale, limit);
+    return cropPlan(width, height, config, { scale,
+      x: left ? anchorX - scale * rw : anchorX, y: top ? anchorY - scale * rh : anchorY });
   }
   function filename(target, kind) {
     return `${Math.floor(Date.now() / 1000)}_${slug(target.title)}${target.year ? '-' + target.year : ''}_${kind === 'backdrop' ? 'bg' : 'poster'}.jpg`;
@@ -757,6 +772,16 @@
     return control;
   }
   function link(text, href) { return element('a', text, { href, target: '_blank', rel: 'noopener noreferrer' }); }
+  function withIcon(control, label, path) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = root.document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true');
+    const shape = root.document.createElementNS(ns, 'path');
+    shape.setAttribute('d', path); svg.append(shape);
+    control.title = label; control.setAttribute('aria-label', label);
+    control.append(svg);
+    return control;
+  }
   function originalLink(name, { original, sourceURL }) {
     const format = original.type.split(';')[0].replace(/^image\//, '').replace('svg+xml', 'svg');
     const suffix = new URL(sourceURL).pathname.split('.').pop().toLowerCase();
@@ -764,7 +789,65 @@
     const download = name.replace(/\.jpg$/, '_original' + (ext ? '.' + ext.replace('jpeg', 'jpg') : ''));
     // Opening an untrusted SVG or document in a new tab must not run scripts under TMDB's origin.
     const file = /^image\/(?!svg)/.test(original.type) ? original : original.slice(0, original.size, 'application/octet-stream');
-    return element('a', 'Save original', { href: root.URL.createObjectURL(file), download, class: 'save-original' });
+    return withIcon(element('a', null, { href: root.URL.createObjectURL(file), download, class: 'save-original' }),
+      'Save original', 'M5 2h9l5 5v15H5z M14 2v5h5 M12 9v9 M8.5 14.5 12 18l3.5-3.5');
+  }
+  function cropEditor({ image, width, height }, config, crop) {
+    const frame = element('div', null, { class: 'crop-frame', title: 'Drag to move the crop', tabindex: '0',
+      role: 'group', 'aria-label': 'Crop area. Use arrow keys to move and plus or minus to resize.' });
+    frame.style.width = `min(100%, ${100 * width / height}cqh, ${width}px)`;
+    const box = element('div', null, { class: 'crop-box' });
+    if (crop.maxScale > crop.minScale) {
+      for (const corner of ['nw', 'ne', 'sw', 'se']) {
+        box.append(element('span', null, { class: 'crop-handle', 'data-corner': corner, title: 'Drag to resize' }));
+      }
+    }
+    frame.append(image, box);
+    const dimensions = element('span', null, { class: 'crop-dimensions' });
+    function render(next) {
+      crop = next;
+      box.style.left = `${100 * crop.x / width}%`;
+      box.style.top = `${100 * crop.y / height}%`;
+      box.style.width = `${100 * crop.cropWidth / width}%`;
+      box.style.height = `${100 * crop.cropHeight / height}%`;
+      dimensions.textContent = `${crop.width}×${crop.height}`;
+    }
+    render(crop);
+    const center = button('Center', () => render(cropPlan(width, height, config, { scale: crop.scale })));
+    frame.addEventListener('keydown', event => {
+      if (center.disabled || event.ctrlKey || event.metaKey || event.altKey) return;
+      let { x, y, scale } = crop;
+      switch (event.key) {
+        case 'ArrowLeft': x--; break;
+        case 'ArrowRight': x++; break;
+        case 'ArrowUp': y--; break;
+        case 'ArrowDown': y++; break;
+        case '+': case '-':
+          scale = clamp(scale + (event.key === '+' ? 1 : -1), crop.minScale, crop.maxScale);
+          x += (crop.cropWidth - scale * config.ratioWidth) / 2;
+          y += (crop.cropHeight - scale * config.ratioHeight) / 2;
+          break;
+        default: return;
+      }
+      event.preventDefault();
+      render(cropPlan(width, height, config, { x, y, scale }));
+    });
+    let start;
+    frame.addEventListener('pointerdown', event => {
+      if (!event.isPrimary || event.button !== 0 || center.disabled) return;
+      event.preventDefault();
+      frame.focus({ preventScroll: true });
+      frame.setPointerCapture(event.pointerId);
+      start = { x: event.clientX, y: event.clientY, crop, corner: event.target.dataset.corner };
+    });
+    frame.addEventListener('pointermove', event => {
+      if (!event.isPrimary || !frame.hasPointerCapture(event.pointerId) || center.disabled) return;
+      const dx = (event.clientX - start.x) * width / frame.clientWidth;
+      const dy = (event.clientY - start.y) * height / frame.clientHeight;
+      if (start.corner) render(resizeCrop(width, height, config, start.crop, start.corner, dx, dy));
+      else render(cropPlan(width, height, config, { scale: start.crop.scale, x: start.crop.x + dx, y: start.crop.y + dy }));
+    });
+    return { frame, dimensions, center, get crop() { return crop; } };
   }
   const CSS = `
     :host { all: initial; font: 14px/1.5 system-ui,sans-serif; color:#edf4fb; }
@@ -784,16 +867,24 @@
     .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr)); gap:16px; }
     .artwork-grid { grid-template-columns:repeat(auto-fill,minmax(min(270px,100%),1fr)); align-items:start; }
     .card { padding:14px; border:1px solid #426279; border-radius:8px; overflow:hidden; }
+    .panel:has(.artwork-grid) { padding-bottom:12px; }
+    .artwork-grid .card { padding-block:10px; }
+    .artwork-grid p { margin:6px 0; }
     .artwork-sources { display:flex; flex-wrap:wrap; gap:4px 12px; }
     .artwork-provider-name, .artwork-sources a { white-space:nowrap; }
-    .artwork-footer { display:grid; gap:12px; margin-top:12px; padding-top:12px; border-top:1px solid #426279; }
+    .artwork-footer { display:grid; gap:8px; margin-top:8px; padding-top:8px; border-top:1px solid #426279; }
     .artwork-language { display:grid; grid-template-columns:auto minmax(0,1fr); gap:12px; }
     .artwork-language input { width:100%; min-width:0; }
-    .artwork-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
-    .artwork-actions button { grid-column:1/-1; }
-    .artwork-actions a { display:flex; align-items:center; justify-content:center; padding:9px 6px; border:1px solid #426279; border-radius:6px; text-decoration:none; }
+    svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.9; stroke-linecap:round; stroke-linejoin:round; pointer-events:none; }
+    .artwork-actions { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:8px; align-items:center; }
+    .artwork-actions button { min-height:40px; padding:4px 6px; }
+    .artwork-actions a { display:grid; place-items:center; width:40px; height:40px; border:1px solid #426279; border-radius:6px; }
     .artwork-actions a:hover { background:#19384d; border-color:#69d5fb; }
-    @media (max-width:420px) { .artwork-actions { grid-template-columns:1fr; } }
+    @media (max-width:350px) {
+      .artwork-actions { gap:6px; }
+      .artwork-actions a { width:36px; height:36px; }
+      .artwork-actions button { min-height:36px; font-size:13px; padding:4px; }
+    }
     .exact-match { border-color:#648c7d; background:#16332f; } .match-label { display:block; color:#abcabb; font-size:12px; margin:4px 0; }
     details { margin-top:18px; } .google-section { grid-column:1/-1; }
     .google-heading { display:block; font-size:16px; margin-bottom:14px; }
@@ -803,10 +894,14 @@
     .google-actions { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; padding-top:12px; margin-top:auto; }
     .google-note { font-size:12px; color:#b3c5d3; } .google-summary { margin:12px 0 0; }
     img { display:block; width:100%; height:auto; }
+    .artwork-preview { position:relative; }
     .artwork-image { display:block; position:relative; width:100%; padding:0; overflow:hidden; background:transparent; cursor:zoom-in; }
     .artwork-image:hover { background:transparent; }
     .artwork-image img { aspect-ratio:16/9; object-fit:cover; } .artwork-image.poster img { aspect-ratio:2/3; }
-    .enlarge-icon { position:absolute; right:8px; bottom:8px; padding:2px 7px; border-radius:4px; background:#102435cc; font-size:20px; line-height:1.4; }
+    .enlarge-icon, .crop-icon { position:absolute; display:grid; place-items:center; width:34px; height:34px; padding:0; border-radius:5px; background:#102435df; }
+    .enlarge-icon { left:8px; bottom:8px; font-size:20px; }
+    .crop-icon { right:8px; bottom:8px; }
+    .crop-icon:hover, .artwork-image:hover .enlarge-icon { background:#166a94; }
     .image-viewer { position:fixed; inset:0; z-index:2; display:flex; flex-direction:column; background:#07111af5; padding:16px; }
     .image-viewer .dialog-header { position:static; flex-shrink:0; margin:0 0 12px; padding:0; background:transparent; }
     .viewer-stage { flex:1; min-height:0; overflow:auto; display:flex; align-items:center; justify-content:center; }
@@ -814,12 +909,18 @@
     .viewer-stage.actual-size { display:block; } .viewer-stage.actual-size img { max-width:none; max-height:none; margin:auto; }
     .viewer-controls { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:12px; flex-shrink:0; padding-top:12px; }
     .crop-stage { container-type:size; }
-    .crop-frame { position:relative; overflow:hidden; touch-action:none; user-select:none; }
+    .crop-frame { position:relative; overflow:hidden; touch-action:none; user-select:none; cursor:move; }
     .crop-frame img { width:100%; pointer-events:none; }
-    .crop-box { position:absolute; top:0; left:0; width:100%; height:100%; outline:2px solid white; outline-offset:-2px; box-shadow:0 0 0 100vmax #000a; }
-    .viewer-controls input[type=range] { width:min(45vw,320px); padding:0; cursor:pointer; }
-    @media (max-width:600px) { .viewer-controls label { flex-basis:100%; justify-content:center; } }
-    button:focus-visible { outline:2px solid #69d5fb; outline-offset:3px; }
+    .crop-box { position:absolute; outline:2px solid white; outline-offset:-2px; box-shadow:0 0 0 100vmax #000a; }
+    .crop-handle { position:absolute; width:min(28px,40%); height:min(28px,40%); cursor:nwse-resize; }
+    .crop-handle::after { content:''; position:absolute; box-sizing:border-box; width:min(15px,100%); height:min(15px,100%); background:white; border:1px solid #102435; border-radius:3px; }
+    [data-corner^=n], [data-corner^=n]::after { top:0; }
+    [data-corner^=s], [data-corner^=s]::after { bottom:0; }
+    [data-corner$=w], [data-corner$=w]::after { left:0; }
+    [data-corner$=e], [data-corner$=e]::after { right:0; }
+    [data-corner=ne], [data-corner=sw] { cursor:nesw-resize; }
+    .crop-dimensions { font-variant-numeric:tabular-nums; }
+    button:focus-visible, a:focus-visible { outline:2px solid #69d5fb; outline-offset:3px; }
     .error { color:#ffc5b8; } .status { white-space:pre-wrap; } .status:empty { display:none; }
   `;
 
@@ -1357,27 +1458,33 @@
         this.addArtworkSource(card, source);
         const block = element('div');
         const title = asset.title || this.target.title;
-        const img = element('img', null, { alt: title, width: prepared.crop.width, height: prepared.crop.height });
+        const preview = element('div', null, { class: 'artwork-preview' });
+        const img = element('img', null, { alt: title });
         const enlarge = button(null, () => this.showImage(img.src, title, prepared.crop, enlarge));
         enlarge.className = 'artwork-image' + (config.kind === 'poster' ? ' poster' : '');
         enlarge.setAttribute('aria-label', `Enlarge ${title}`); enlarge.title = 'Enlarge image';
         enlarge.append(img, element('span', '⤢', { class: 'enlarge-icon', 'aria-hidden': 'true' }));
+        preview.append(enlarge);
         const size = element('p');
         const name = filename(this.target, config.kind);
-        const save = element('a', 'Save JPEG', { download: name, class: 'save-jpeg' });
+        const save = withIcon(element('a', null, { download: name, class: 'save-jpeg' }),
+          'Save JPEG', 'M12 3v12 M7 10l5 5 5-5 M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4');
         const update = (crop, blob) => {
           const url = root.URL.createObjectURL(blob);
           if (this.urls.delete(img.src)) root.URL.revokeObjectURL(img.src);
           this.urls.add(url);
           prepared.crop = crop; prepared.blob = blob;
+          img.width = crop.width; img.height = crop.height;
           img.src = save.href = url;
           size.textContent = `${prepared.sourceWidth}×${prepared.sourceHeight} → JPEG ${crop.width}×${crop.height} · ${(blob.size / 1024).toFixed(0)} KB`;
         };
         update(prepared.crop, prepared.blob);
-        block.append(element('p', title), enlarge, size);
-        if (prepared.crop.cropWidth < prepared.sourceWidth || prepared.crop.cropHeight < prepared.sourceHeight) {
-          const adjust = button('Adjust crop', () => this.adjustCrop(prepared, config, title, adjust, update));
-          block.append(adjust);
+        block.append(element('p', title), preview, size);
+        const { crop } = prepared;
+        if (crop.maxScale > crop.minScale || crop.cropWidth < prepared.sourceWidth || crop.cropHeight < prepared.sourceHeight) {
+          const adjust = button(null, () => this.adjustCrop(prepared, config, title, adjust, update));
+          adjust.className = 'crop-icon';
+          preview.append(withIcon(adjust, 'Adjust crop', 'M6 2v14a2 2 0 0 0 2 2h14 M2 6h14a2 2 0 0 1 2 2v14'));
         }
         if (config.kind === 'poster' && prepared.sourceWidth >= prepared.sourceHeight) {
           block.append(element('p', 'This provider artwork is landscape. The poster crop removes the sides; check that titles and faces remain intact.', { class: 'error' }));
@@ -1412,7 +1519,7 @@
       this.viewer.addEventListener('keydown', event => {
         if (event.key === 'Escape') { event.preventDefault(); this.closeImage(); }
         if (event.key === 'Tab') {
-          const items = [...this.viewer.querySelectorAll('button:enabled,input:enabled,[tabindex="0"]')];
+          const items = [...this.viewer.querySelectorAll('button:enabled,[tabindex="0"]')];
           const index = items.indexOf(this.shadow.activeElement);
           event.preventDefault(); items[(index + (event.shiftKey ? -1 : 1) + items.length) % items.length].focus();
         }
@@ -1446,56 +1553,25 @@
       source.close();
       if (!stage.isConnected) return;
       status.textContent = '';
-      const { image, width, height } = source;
-      const { crop } = prepared;
-      // The largest fixed-ratio crop can move along only one axis.
-      const horizontal = crop.cropWidth < width;
-      const travel = 1 - (horizontal ? crop.cropWidth / width : crop.cropHeight / height);
+      source.image.alt = title;
+      const editor = cropEditor(source, config, prepared.crop);
       stage.classList.add('crop-stage');
-      const frame = element('div', null, { class: 'crop-frame', title: 'Drag to move the crop' });
-      frame.style.width = `min(100%, ${100 * width / height}cqh, ${width}px)`;
-      frame.style.cursor = horizontal ? 'ew-resize' : 'ns-resize';
-      const box = element('div', null, { class: 'crop-box' });
-      box.style[horizontal ? 'width' : 'height'] = `${100 * (1 - travel)}%`;
-      image.alt = title;
-      frame.append(image, box); stage.append(frame);
-      const slider = element('input', null, { type: 'range', min: 0, max: 100, step: 'any', value: crop.position * 100, 'aria-label': 'Crop position' });
-      const label = element('label', horizontal ? 'Left' : 'Top');
-      label.append(slider, horizontal ? 'Right' : 'Bottom');
-      const move = () => { box.style[horizontal ? 'left' : 'top'] = `${slider.valueAsNumber * travel}%`; };
-      slider.addEventListener('input', move); move();
-      const center = button('Center', () => { slider.value = 50; move(); });
-      const coordinate = event => horizontal ? event.clientX : event.clientY;
-      let start;
-      frame.addEventListener('pointerdown', event => {
-        if (!event.isPrimary || event.button !== 0 || slider.disabled) return;
-        event.preventDefault();
-        slider.focus({ preventScroll: true });
-        frame.setPointerCapture(event.pointerId);
-        start = { pixel: coordinate(event), position: slider.valueAsNumber };
-      });
-      frame.addEventListener('pointermove', event => {
-        if (!event.isPrimary || !frame.hasPointerCapture(event.pointerId) || slider.disabled) return;
-        const distance = travel * (horizontal ? frame.clientWidth : frame.clientHeight);
-        slider.value = start.position + 100 * (coordinate(event) - start.pixel) / distance;
-        move();
-      });
+      stage.append(editor.frame);
       const apply = button('Apply crop', async () => {
-        const next = cropPlan(width, height, config, slider.valueAsNumber / 100);
         close.focus();
-        slider.disabled = center.disabled = apply.disabled = true;
+        editor.center.disabled = apply.disabled = true;
         status.textContent = 'Preparing JPEG…';
         try {
-          const blob = await encodeJPEG(image, next);
+          const blob = await encodeJPEG(source.image, editor.crop);
           if (!stage.isConnected) return;
-          update(next, blob);
+          update(editor.crop, blob);
           this.closeImage();
         } catch (error) {
           status.textContent = error.message;
-          slider.disabled = center.disabled = apply.disabled = false;
+          editor.center.disabled = apply.disabled = false;
         }
       });
-      controls.append(label, center, apply);
+      controls.append(editor.dimensions, editor.center, apply);
     }
     closeImage(restoreFocus = true) {
       if (!this.viewer) return;

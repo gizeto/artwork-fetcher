@@ -321,6 +321,11 @@ test('center cropping respects maximum size, exact ratio and no upscaling', t =>
   assert.equal(square.x, 0); assert.equal(square.y, 437.5); assert.equal(square.width / square.height, 16 / 9);
   const small = api.cropPlan(640, 480, c);
   assert.equal(small.valid, false); assert.equal(small.width, 640);
+  const reduced = api.cropPlan(4096, 2304, c, { scale: 10, x: -40, y: 5000 });
+  assert.deepEqual([reduced.x, reduced.y, reduced.cropWidth, reduced.cropHeight], [0, 1584, 1280, 720]);
+  assert.equal(reduced.width, 1280); assert.equal(reduced.height, 720);
+  const enlarged = api.cropPlan(1920, 1080, c, { scale: 240 });
+  assert.equal(enlarged.cropWidth, 1920); assert.equal(enlarged.width, 1920);
 });
 
 test('multipart uses a JPEG file and the captured field names; response parses safely', t => {
@@ -350,7 +355,8 @@ function mockApp(t, customRequest) {
   };
   const target = api.targetFromPage(w.document, w.location.href);
   const app = new api.App(target, { request, waf: async () => {}, cross: async () => JSON.stringify(JSON.parse(fixture('justwatch.json'))),
-    prepare: async asset => ({ blob: new w.Blob(['jpeg'], { type: 'image/jpeg' }), crop: { width: 2000, height: 3000, cropWidth: 2000, cropHeight: 3000 },
+    prepare: async (asset, config) => ({ blob: new w.Blob(['jpeg'], { type: 'image/jpeg' }),
+      crop: api.cropPlan(2000, 3000, config || api.uploadConfig(env.doc(fixture('movie-poster.html')), 'poster', target)),
       original: new w.Blob(['source'], { type: 'image/avif' }), sourceURL: asset.url, sourceWidth: 2000, sourceHeight: 3000 }) });
   t.after(() => app.cleanup());
   app.shell('Test'); app.kind = 'poster';
@@ -378,7 +384,15 @@ test('Save original keeps the chosen source bytes and format separate from the p
   assert.equal(objectURLs.get(original.href), prepared.original);
   assert.equal(objectURLs.get(jpeg.href), prepared.blob);
   assert.equal(jpeg.href, app.results.querySelector('img').src);
-  assert.doesNotMatch(app.results.textContent, /Adjust crop/, 'an exact ratio has no movable crop');
+  const actions = app.results.querySelector('.artwork-actions');
+  assert.deepEqual([...actions.children].map(el => el.title || el.textContent), ['Upload this image', 'Save JPEG', 'Save original']);
+  const crop = app.results.querySelector('.crop-icon');
+  assert.equal(crop.parentNode, app.results.querySelector('.artwork-image').parentNode);
+  for (const [control, hint] of [[crop, 'Adjust crop'], [jpeg, 'Save JPEG'], [original, 'Save original']]) {
+    assert.equal(control.title, hint); assert.equal(control.getAttribute('aria-label'), hint);
+    assert.equal(control.textContent, ''); assert.ok(control.querySelector('svg[aria-hidden=true]'));
+  }
+  assert.notEqual(jpeg.querySelector('path').getAttribute('d'), original.querySelector('path').getAttribute('d'));
   assert.equal(calls.length, 0);
   app.close.click(); assert.equal(objectURLs.size, 0);
 });
@@ -402,7 +416,7 @@ async function cropPreview(t, width, height) {
   const env = mockApp(t);
   const { app, api, w } = env;
   const prepare = app.prepare;
-  app.prepare = async (asset, config) => ({ ...await prepare(asset), sourceWidth: width, sourceHeight: height,
+  app.prepare = async (asset, config) => ({ ...await prepare(asset, config), sourceWidth: width, sourceHeight: height,
     crop: api.cropPlan(width, height, config) });
   const upload = await addPreview(env);
   const original = app.results.querySelector('.save-original');
@@ -414,30 +428,35 @@ async function cropPreview(t, width, height) {
   };
   w.HTMLCanvasElement.prototype.getContext = () => ({ fillRect() {}, drawImage(...args) { draws.push(args); } });
   w.HTMLCanvasElement.prototype.toBlob = callback => callback(new w.Blob([new Uint8Array(2048)], { type: 'image/jpeg' }));
-  const button = text => [...app.shadow.querySelectorAll('button')].find(b => b.textContent === text);
+  const button = text => [...app.shadow.querySelectorAll('button')].find(b => b.textContent === text || b.title === text);
   const edit = async () => {
     button('Adjust crop').click(); await tick();
-    return app.viewer.querySelector('[aria-label="Crop position"]');
+    const frame = app.viewer.querySelector('.crop-frame');
+    Object.defineProperties(frame, { clientWidth: { value: width / 4 }, clientHeight: { value: height / 4 } });
+    frame.setPointerCapture = id => { frame.hasPointerCapture = pointer => pointer === id; };
+    return frame;
   };
-  return { ...env, image, draws, upload, original, jpeg, button, edit };
+  const drag = (target, dx, dy) => {
+    for (const [type, clientX, clientY] of [['pointerdown', 0, 0], ['pointermove', dx, dy]]) {
+      const event = new w.MouseEvent(type, { clientX, clientY, cancelable: true, bubbles: true });
+      target.dispatchEvent(Object.assign(event, { isPrimary: true, pointerId: 1 }));
+      if (type === 'pointerdown') assert.equal(event.defaultPrevented, true);
+    }
+  };
+  return { ...env, image, draws, upload, original, jpeg, button, edit, drag };
 }
 
 test('dragging a poster crop updates the preview, JPEG download and confirmed upload together', async t => {
-  const { app, w, image, draws, upload, original, jpeg, objectURLs, calls, button, edit } = await cropPreview(t, 1600, 1200);
+  const { app, image, draws, upload, original, jpeg, objectURLs, calls, button, edit, drag } = await cropPreview(t, 1600, 1200);
   const before = jpeg.getAttribute('href'), source = original.href;
-  const slider = await edit();
-  const frame = app.viewer.querySelector('.crop-frame');
+  const frame = await edit();
   const box = frame.querySelector('.crop-box');
-  assert.equal(slider.value, '50'); assert.equal(box.style.left, '25%');
-  Object.defineProperty(frame, 'clientWidth', { value: 400 });
-  frame.setPointerCapture = id => { frame.hasPointerCapture = pointer => pointer === id; };
-  for (const [type, clientX] of [['pointerdown', 200], ['pointermove', 500]]) {
-    const event = Object.assign(new w.MouseEvent(type, { clientX, cancelable: true }), { isPrimary: true, pointerId: 1 });
-    frame.dispatchEvent(event);
-    if (type === 'pointerdown') assert.equal(event.defaultPrevented, true);
-  }
-  assert.equal(app.shadow.activeElement, slider, 'dragging keeps keyboard shortcuts inside the editor');
-  assert.equal(slider.value, '100'); assert.equal(box.style.left, '50%');
+  assert.equal(app.viewer.querySelector('input[type=range]'), null);
+  assert.equal(app.viewer.querySelector('.crop-dimensions').textContent, '800×1200');
+  assert.equal(box.style.left, '25%');
+  drag(frame, 300, 0);
+  assert.equal(app.shadow.activeElement, frame, 'dragging keeps keyboard shortcuts inside the editor');
+  assert.equal(box.style.left, '50%');
   assert.equal(jpeg.getAttribute('href'), before); assert.equal(draws.length, 0);
   button('Apply crop').click(); await tick();
   assert.deepEqual(draws, [[image, 800, 0, 800, 1200, 0, 0, 800, 1200]]);
@@ -455,33 +474,94 @@ test('dragging a poster crop updates the preview, JPEG download and confirmed up
   app.close.click(); assert.equal(objectURLs.size, 0);
 });
 
+test('resizing an exact-ratio poster allows two-axis movement and persists the applied size', async t => {
+  const { app, image, draws, original, edit, button, drag } = await cropPreview(t, 1000, 1500);
+  const source = original.href;
+  await edit();
+  const box = app.viewer.querySelector('.crop-box');
+  assert.equal(box.querySelectorAll('.crop-handle').length, 4);
+  drag(box.querySelector('[data-corner=nw]'), 50, 75);
+  assert.deepEqual([box.style.left, box.style.top, box.style.width, box.style.height], ['20%', '20%', '80%', '80%']);
+  assert.equal(app.viewer.querySelector('.crop-dimensions').textContent, '800×1200');
+  drag(box, -25, -50);
+  button('Apply crop').click(); await tick();
+  assert.deepEqual(draws, [[image, 100, 100, 800, 1200, 0, 0, 800, 1200]]);
+  assert.equal(original.href, source);
+  const preview = app.results.querySelector('.artwork-image img');
+  assert.equal(preview.width, 800); assert.equal(preview.height, 1200);
+  await edit();
+  assert.equal(app.viewer.querySelector('.crop-box').style.width, '80%');
+  assert.equal(app.viewer.querySelector('.crop-box').style.left, '10%');
+  button('Apply crop').click(); await tick();
+  assert.deepEqual(draws[1], draws[0]);
+});
+
+test('corner resizing preserves the opposite corner and stops at the source and TMDB limits', async t => {
+  const { app, edit, drag } = await cropPreview(t, 1000, 1500);
+  await edit();
+  const box = app.viewer.querySelector('.crop-box');
+  for (const [corner, dx, dy] of [['se', -1, -1], ['ne', -1, 1], ['sw', 1, -1], ['nw', 1, 1]]) {
+    const handle = box.querySelector(`[data-corner=${corner}]`);
+    drag(handle, 500 * dx, 500 * dy);
+    assert.equal(box.style.left, dx > 0 ? '50%' : '0%');
+    assert.equal(box.style.top, dy > 0 ? '50%' : '0%');
+    assert.equal(box.style.width, '50%'); assert.equal(box.style.height, '50%');
+    drag(handle, -500 * dx, -500 * dy);
+    assert.equal(box.style.width, '100%'); assert.equal(box.style.height, '100%');
+  }
+});
+
+test('the focused crop supports keyboard resizing and movement without sliders', async t => {
+  const { app, w, image, draws, edit, button } = await cropPreview(t, 1600, 1200);
+  const frame = await edit();
+  frame.focus();
+  for (const key of ['-', '-', 'ArrowLeft', 'ArrowDown']) {
+    frame.dispatchEvent(new w.KeyboardEvent('keydown', { key, bubbles: true }));
+  }
+  assert.equal(app.viewer.querySelector('.crop-dimensions').textContent, '796×1194');
+  button('Apply crop').click(); await tick();
+  assert.deepEqual(draws, [[image, 401, 4, 796, 1194, 0, 0, 796, 1194]]);
+});
+
+test('Center preserves the resized crop and the minimum-size source needs no crop controls', async t => {
+  const { image, draws, edit, button, drag } = await cropPreview(t, 1600, 1200);
+  const frame = await edit();
+  drag(frame.querySelector('[data-corner=se]'), -500, -500);
+  button('Center').click();
+  button('Apply crop').click(); await tick();
+  assert.deepEqual(draws, [[image, 550, 225, 500, 750, 0, 0, 500, 750]]);
+  const minimum = await cropPreview(t, 500, 750);
+  assert.equal(minimum.app.results.querySelector('.crop-icon'), null);
+});
+
 test('vertical crop positions persist on reopen and cancelling a reset preserves the last JPEG', async t => {
-  const { app, w, draws, image, jpeg, button, edit } = await cropPreview(t, 800, 2400);
-  const slider = await edit();
-  slider.value = 0; slider.dispatchEvent(new w.Event('input'));
+  const { app, w, draws, image, jpeg, button, edit, drag } = await cropPreview(t, 800, 2400);
+  drag(await edit(), 0, -200);
   assert.equal(app.viewer.querySelector('.crop-box').style.top, '0%');
   button('Apply crop').click(); await tick();
   assert.deepEqual(draws, [[image, 0, 0, 800, 1200, 0, 0, 800, 1200]]);
   const saved = jpeg.getAttribute('href');
   const reopened = await edit();
-  assert.equal(reopened.value, '0');
-  button('Center').click(); assert.equal(reopened.value, '50');
+  assert.equal(reopened.querySelector('.crop-box').style.top, '0%');
+  button('Center').click();
   assert.equal(app.viewer.querySelector('.crop-box').style.top, '25%');
   reopened.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   assert.equal(app.viewer, null); assert.equal(jpeg.href, saved); assert.equal(draws.length, 1);
 });
 
 test('a failed or cancelled crop never replaces a usable JPEG or revives a closed viewer', async t => {
-  const { app, w, jpeg, objectURLs, calls, button, edit } = await cropPreview(t, 1600, 1200);
+  const { app, w, jpeg, objectURLs, calls, button, edit, drag } = await cropPreview(t, 1600, 1200);
   let finish;
   w.HTMLCanvasElement.prototype.toBlob = callback => { finish = callback; };
   const before = jpeg.getAttribute('href');
-  const slider = await edit();
-  slider.value = 0;
-  button('Apply crop').click(); assert.equal(slider.disabled, true);
+  const frame = await edit();
+  drag(frame, -100, 0);
+  button('Apply crop').click(); assert.equal(button('Center').disabled, true);
+  frame.dispatchEvent(Object.assign(new w.MouseEvent('pointermove', { clientX: 100 }), { isPrimary: true, pointerId: 1 }));
+  assert.equal(frame.querySelector('.crop-box').style.left, '0%');
   finish(null); await tick();
   assert.match(app.viewer.textContent, /JPEG conversion failed/);
-  assert.equal(slider.disabled, false); assert.equal(jpeg.getAttribute('href'), before);
+  assert.equal(button('Center').disabled, false); assert.equal(jpeg.getAttribute('href'), before);
   button('Apply crop').click();
   app.viewer.querySelector('[aria-label="Close crop editor"]').click();
   finish(new w.Blob(['late'], { type: 'image/jpeg' })); await tick();

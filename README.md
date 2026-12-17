@@ -21,11 +21,14 @@ Supports movies and whole TV series. No API key or backend required.
   static HTML; if JavaScript is required, paste a direct image URL.
 - If fetching is blocked, use **Open source tab**, resolve the challenge, and click
   **Send artwork to TMDB**. Google consent/challenges use **Open Google to resolve**.
-- Images start with a centered 16:9 or 2:3 crop within TMDB's limits, without enlarging.
-  When there’s room to move, choose **Adjust crop**, drag the frame or use the
-  slider, then **Apply crop**. **Center** resets the position. **Escape** cancels.
-- Review the JPEG and language, then **Upload this image** or **Save JPEG**.
-  **Save original** downloads the source file before cropping or resizing.
+- Click **Adjust crop** at the bottom right of the image. Drag a corner to resize
+  the frame or drag inside to move it. With the frame focused, use the arrow keys
+  to move and **+** or **−** to resize. Crops keep
+  the 16:9 or 2:3 ratio and respect TMDB's size limits without enlarging.
+  **Center** resets the position. **Apply crop** saves the edit. **Escape** cancels.
+- Review the JPEG and language, then **Upload this image** or use a download icon.
+  **Save JPEG** (tray) saves the preview. **Save original** (document) downloads
+  the source file before cropping or resizing.
   Identical artwork URLs share one preview, with links to each source region.
 - Click an image to open a full-screen preview; **View at 100%** lets you inspect
   details by scrolling. **Escape** or **×** closes the preview.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB Artwork Fetcher
 // @namespace    https://github.com/gizeto/artwork-fetcher
-// @version      1.10.0
+// @version      1.11.0
 // @author       gizeto
 // @homepageURL  https://github.com/gizeto/artwork-fetcher
 // @supportURL   https://github.com/gizeto/artwork-fetcher/issues
@@ -29,6 +29,7 @@
 // @match        https://www.disneyplus.com/*
 // @match        https://disneyplus.com/*
 // @match        https://www.netflix.com/*
+// @match        https://www.hbomax.com/*
 // @match        https://www.google.com/search*
 // @connect      www.google.com
 // @connect      apis.justwatch.com
@@ -57,6 +58,8 @@
 // @connect      disney.images.edge.bamgrid.com
 // @connect      netflix.com
 // @connect      nflxso.net
+// @connect      hbomax.com
+// @connect      beam-images.warnermediacdn.com
 // @connect      *
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
@@ -77,7 +80,8 @@
   const AMAZON = new Set(['amazon.com', 'amazon.co.uk', 'amazon.de', 'amazon.fr', 'amazon.it',
     'amazon.es', 'amazon.ca', 'amazon.com.au', 'amazon.co.jp', 'amazon.in', 'amazon.com.br',
     'amazon.com.mx', 'amazon.pl', 'primevideo.com']);
-  const GOOGLE_PROVIDERS = { Amazon: 'prime video', 'Apple TV': 'apple tv', 'Disney+': 'disney plus', Netflix: 'netflix' };
+  const HBO_IMAGES = 'https://beam-images.warnermediacdn.com/BEAM_LWM_DELIVERABLES/';
+  const GOOGLE_PROVIDERS = { Amazon: 'prime video', 'Apple TV': 'apple tv', 'Disney+': 'disney plus', Netflix: 'netflix', 'HBO Max': 'hbo max' };
   const TTL = 10 * 60 * 1000;
   const PREFIX = 'tmdb-artwork-job:';
   const CACHE_PREFIX = 'tmdb-artwork-cache:v1:';
@@ -200,15 +204,21 @@
       if (u.hostname === 'www.kanopy.com') return 'Kanopy';
       if (['www.disneyplus.com', 'disneyplus.com'].includes(u.hostname)) return 'Disney+';
       if (['www.netflix.com', 'netflix.com'].includes(u.hostname)) return 'Netflix';
+      if (['www.hbomax.com', 'hbomax.com', 'play.hbomax.com'].includes(u.hostname)) return 'HBO Max';
       if (AMAZON.has(u.hostname.replace(/^(?:www|watch)\./, ''))) return 'Amazon';
     } catch (_) { /* Not a provider link. */ }
     return null;
   }
   function canonicalProvider(url) {
-    const u = new URL(url);
-    if (provider(url) === 'Netflix') return 'https://www.netflix.com' + u.pathname.replace(/\/$/, '');
+    const u = new URL(url), name = provider(url);
+    if (name === 'Netflix') return 'https://www.netflix.com' + u.pathname.replace(/\/$/, '');
+    if (name === 'HBO Max') {
+      // JustWatch can link to the first episode. Fetch the public series page.
+      const path = u.pathname.replace(/(\/show\/[^/]+)\/s\d+(?:\/e\d+(?:-[^/]+)?\/[a-f\d-]{36})?\/?$/i, '$1');
+      return 'https://www.hbomax.com' + path.replace(/\/$/, '');
+    }
     const gti = u.searchParams.get('gti');
-    if (u.hostname.startsWith('watch.') && provider(url) === 'Amazon' && /^amzn1\.dv\.gti\.[a-z0-9-]+$/i.test(gti || '')) {
+    if (u.hostname.startsWith('watch.') && name === 'Amazon' && /^amzn1\.dv\.gti\.[a-z0-9-]+$/i.test(gti || '')) {
       return `https://www.${u.hostname.slice(6)}/gp/video/detail/${encodeURIComponent(gti)}`;
     }
     const keep = new URLSearchParams();
@@ -224,6 +234,7 @@
       case 'Apple TV': return /\/(movie|show)\/[^/]+\/umc\./.test(pathname);
       case 'Amazon': return /\/(?:detail|dp|product)\/[^/]+/.test(pathname);
       case 'Netflix': return /^(?:\/[a-z]{2}(?:-[a-z]{2})?)?\/title\/\d+\/?$/i.test(pathname);
+      case 'HBO Max': return /^(?:\/[a-z]{2}){0,2}\/(?:show|movie)\/[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}\/?$/i.test(pathname);
       case 'Disney+': return /^(?:\/[a-z]{2}(?:-[a-z]{2})?)?\/(?:browse\/entity-[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}|(?:movies|series)\/[^/]+\/[a-z\d-]+)\/?$/i.test(pathname);
       default: return false;
     }
@@ -247,7 +258,7 @@
   }
   function sourceIdentity(source) {
     const u = new URL(source.url);
-    if (['Disney+', 'Netflix'].includes(source.provider)) return source.provider + ':' + titlePageId(source.url);
+    if (['Disney+', 'Netflix', 'HBO Max'].includes(source.provider)) return source.provider + ':' + titlePageId(source.url);
     return source.provider + ':' + (u.pathname.match(/\/(umc\.[^/]+|[A-Z0-9]{10}|[A-Z0-9]{26})(?:\/|$)/)?.[1] || source.url);
   }
   function googleResults(doc, type) {
@@ -266,7 +277,7 @@
         titleNode.querySelectorAll('cite, time, script, style, [aria-hidden="true"]').forEach(node => node.remove());
         const title = cleanGoogleTitle(titleNode.textContent);
         if (!title || /^https?:\/\//.test(title)) continue;
-        if (source.provider === 'Apple TV' && !url.pathname.includes(type === 'tv' ? '/show/' : '/movie/')) continue;
+        if (['Apple TV', 'HBO Max'].includes(source.provider) && !url.pathname.includes(type === 'tv' ? '/show/' : '/movie/')) continue;
         if (source.provider === 'Disney+' && /\/(movies|series)\//.test(url.pathname) &&
           !url.pathname.includes(type === 'tv' ? '/series/' : '/movies/')) continue;
         source.countries = ['Google', ...(source.provider === 'Apple TV' ? [url.pathname.split('/')[1].toUpperCase()] : [])];
@@ -278,7 +289,7 @@
   }
   function cleanGoogleTitle(value) {
     return String(value || '').replace(/\s+/g, ' ').trim()
-      .replace(/\s*(?:[-|–—:]\s*)?(?:Amazon(?:\.com)?(?:\s+Prime)?\s+Video|Prime\s*Video|Apple\s*TV|Disney\s*\+|Netflix(?: Official Site)?)(?:\s*[-|–—:]?\s*\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago)?\s*$/i, '')
+      .replace(/\s*(?:[-|–—:]\s*)?(?:Amazon(?:\.com)?(?:\s+Prime)?\s+Video|Prime\s*Video|Apple\s*TV|Disney\s*\+|Netflix(?: Official Site)?|HBO\s*Max)(?:\s*[-|–—:]?\s*\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago)?\s*$/i, '')
       .replace(/\s*\|\s*Watch (?:Full Episodes|Full Movie|Now)\s*$/i, '')
       .replace(/^Watch\s+/i, '').trim().slice(0, 300);
   }
@@ -327,6 +338,11 @@
       const page = disneyTitleData(doc, pageURL);
       if (page?.details?.title) return { title: page.details.title, year: year(page.hero?.releaseYear || page.details.release),
         type: page.schema?.['@type'] === 'Movie' ? 'Movie' : page.schema?.['@type'] === 'TVSeries' || page.hero?.seasonsAvailable ? 'TV series' : '' };
+    } else if (name === 'HBO Max') {
+      const page = hboTitleData(doc, pageURL);
+      if (!page?.title) throw new Error('Title/year metadata unavailable.');
+      return { title: page.title, year: year(page.releaseYear),
+        type: page.type === 'movie' ? 'Movie' : page.type === 'show' ? 'TV series' : '' };
     } else if (name === 'Netflix') {
       const page = netflixTitleData(doc, pageURL);
       if (!page) throw new Error('Title/year metadata unavailable.');
@@ -365,13 +381,11 @@
         if (!item.countries.includes(country)) item.countries.push(country);
         for (const offer of node.offers || []) {
           if (['DVD', 'BLURAY', 'BLURAY_4K'].includes(offer.presentationType)) continue;
-          const rawURL = [offer.standardWebURL, offer.preAffiliatedStandardWebURL].find(value => provider(value));
-          if (!rawURL) continue;
-          const name = provider(rawURL);
-          const url = canonicalProvider(rawURL);
-          if (!isTitleLink(url)) continue;
+          const url = [offer.standardWebURL, offer.preAffiliatedStandardWebURL]
+            .filter(provider).map(canonicalProvider).find(isTitleLink);
+          if (!url) continue;
           const found = item.sources.find(source => source.url === url);
-          if (!found) item.sources.push({ url, provider: name, countries: [country] });
+          if (!found) item.sources.push({ url, provider: provider(url), countries: [country] });
           else if (!found.countries.includes(country)) found.countries.push(country);
         }
       }
@@ -384,7 +398,7 @@
     try {
       const u = new URL(url);
       return u.protocol === 'https:' && (u.hostname === 'm.media-amazon.com' ||
-        u.hostname === 'images-na.ssl-images-amazon.com' || u.hostname.endsWith('.mzstatic.com') ||
+        u.hostname === 'images-na.ssl-images-amazon.com' || u.hostname.endsWith('.mzstatic.com') || u.href.startsWith(HBO_IMAGES) ||
         (u.hostname.endsWith('.nflxso.net') && !u.username && !u.password && u.pathname.startsWith('/dnm/api/')) ||
         (u.hostname === 'static-assets.kanopy.com' && u.pathname.startsWith('/video-images/')) ||
         (u.hostname === 'disney.images.edge.bamgrid.com' && /^\/ripcut-delivery\/v2\/variant\/disney\/[a-z\d-]+\/(?:compose|scale)$/i.test(u.pathname)));
@@ -531,6 +545,26 @@
     if (!isImageURL(url) || !new URL(url).hostname.endsWith('.nflxso.net')) return [];
     return [{ title: page.title, url, variants: [url], orientation: kind === 'poster' ? 'portrait' : 'landscape' }];
   }
+  function hboTitleData(doc, pageURL) {
+    const node = doc.querySelector('#__NEXT_DATA__');
+    if (!node) return null;
+    const props = JSON.parse(node.textContent).props?.pageProps;
+    const id = titlePageId(pageURL), canonical = props?.canonicalURL;
+    if (canonical && (provider(canonical) !== 'HBO Max' || !isTitleLink(canonical) || titlePageId(canonical) !== id)) return null;
+    // The idref keys vary by page. Only the matching top-level record describes the whole title.
+    const item = Object.values(props?.mappedData || {}).find(value => value?.hbomaxId === id);
+    if (!item) return null;
+    return { title: item.title?.full || item.title?.short, releaseYear: item.releaseYear, type: props.contentType, images: item.images };
+  }
+  function hboArtwork(doc, kind, pageURL) {
+    const page = hboTitleData(doc, pageURL);
+    if (!page) return [];
+    const images = page.images || {};
+    const poster = kind === 'poster';
+    const url = webURL(poster ? images['poster-with-logo'] : images.default || images['centered-background']);
+    if (!url?.startsWith(HBO_IMAGES + titlePageId(pageURL) + '/')) return [];
+    return [{ title: page.title, url, variants: [url], orientation: poster ? 'portrait' : 'landscape' }];
+  }
   function kanopyAPI(pageURL, webshopId = 9) {
     const source = manualSource(pageURL);
     if (source.provider !== 'Kanopy') throw new Error('Not a Kanopy title page.');
@@ -577,7 +611,7 @@
     return unique;
   }
   function extract(doc, url, kind) {
-    const extractor = { 'Disney+': disneyArtwork, 'Apple TV': appleArtwork, Netflix: netflixArtwork }[provider(url)] || amazonArtwork;
+    const extractor = { 'Disney+': disneyArtwork, 'Apple TV': appleArtwork, Netflix: netflixArtwork, 'HBO Max': hboArtwork }[provider(url)] || amazonArtwork;
     const unique = uniqueArtwork(extractor(doc, kind, url));
     if (!unique.length) throw new Error('No title artwork found. The page may require a challenge or sign-in.');
     return unique;
@@ -1803,7 +1837,7 @@
           }, root.AbortSignal.timeout(30000));
         } else if (provider(root.location.href) === 'Apple TV' && job.kind === 'poster') {
           assets = await fetchApplePoster(root.document, root.location.href, crossRequest, root.AbortSignal.timeout(30000));
-        } else assets = extract(root.document, provider(job.url) === 'Netflix' ? job.url : root.location.href, job.kind);
+        } else assets = extract(root.document, ['Netflix', 'HBO Max'].includes(provider(job.url)) ? job.url : root.location.href, job.kind);
         if (!waitingJob(key)) throw new Error('Request expired. Open a new source tab from TMDB.');
         GM_setValue(key, { ...job, state: 'ready', assets });
         state.textContent = 'Artwork sent. Return to TMDB to preview it.';

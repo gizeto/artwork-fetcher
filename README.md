@@ -2,7 +2,7 @@
 
 Find, crop, and upload posters and backgrounds for TMDB movies and whole TV
 series. This Tampermonkey userscript supports Amazon/Prime Video, Apple TV,
-Kanopy, Disney+, Netflix, and pasted URLs. No API key or backend required.
+Kanopy, Disney+, Netflix, HBO Max, and pasted URLs. No API key or backend required.
 
 ## Install
 
@@ -19,7 +19,8 @@ Green indicates a matching title and year.
 - JustWatch searches first. Google runs if no matching title has a supported
   link. Use **Search Google** anytime or change JustWatch regions in **Settings**.
 - Paste an image or page URL and click **Fetch from URL**. Use public
-  `/title/` links for Netflix and direct image URLs for JavaScript-only pages.
+  `/title/` links for Netflix and `/show/` or `/movie/` links for HBO Max.
+  For JavaScript-only pages, paste a direct image URL.
 - If blocked, choose **Open source tab**, resolve the challenge, then click
   **Send artwork to TMDB**. For Google, use **Open Google to resolve**.
 

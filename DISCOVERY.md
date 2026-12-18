@@ -25,6 +25,11 @@ Google searches, and pasted URLs; results require selection and preview.
   cropped banner. Only a portrait attached to the requested title can supply a
   poster. Recommendation thumbnails are ignored. For multi-season series, the
   latest season's year is omitted from title matching.
+- **HBO Max** uses the public movie or series page. Season and episode links
+  with a show ID resolve to the whole series. Playback-only `/video/watch/`
+  links lack a title ID. The matching title in `__NEXT_DATA__` supplies the
+  poster with its title logo and the 16:9 background, with the centered
+  background as a fallback.
 
 Generic webpages use static HTML images and metadata, without executing scripts
 or crawling linked pages. Google pages needing JavaScript use temporary helper

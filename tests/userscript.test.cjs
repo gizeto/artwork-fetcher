@@ -7,7 +7,7 @@ const { createCanvas, loadImage } = require('@napi-rs/canvas');
 const source = fs.readFileSync(path.join(__dirname, '../artwork-fetcher.user.js'), 'utf8');
 const fixture = name => fs.readFileSync(path.join(__dirname, 'fixtures', name), 'utf8');
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
-const googleQueryCount = 4;
+const googleQueryCount = 5;
 
 function findButton(root, label) {
   return [...root.querySelectorAll('button')].find(button => button.textContent === label || button.title === label);
@@ -365,6 +365,88 @@ test('Netflix falls back to matching public artwork and rejects untrusted or unr
     assert.throws(() => api.extract(page, netflixURL, 'backdrop'), /No title artwork/);
   }
   assert.throws(() => api.extract(doc('<p>Sign in</p>'), netflixURL, 'backdrop'), /No title artwork/);
+});
+
+const hboId = '00000000-0000-4000-8000-000000000501';
+const hboURL = 'https://www.hbomax.com/de/en/show/' + hboId;
+const hboCDN = 'https://beam-images.warnermediacdn.com/BEAM_LWM_DELIVERABLES/' + hboId + '/';
+
+test('HBO Max resolves localized, season and JustWatch episode links to the public series page', t => {
+  const { api, doc } = environment(t);
+  const episode = hboURL + '/s1/e1-the-crossing/00000000-0000-4000-8000-000000000503';
+  const movie = 'https://www.hbomax.com/movie/00000000-0000-4000-8000-000000000504';
+  for (const url of [hboURL + '/?ref=test#share', hboURL + '/s2', episode]) {
+    const source = api.manualSource(url);
+    assert.equal(source.provider, 'HBO Max'); assert.equal(source.url, hboURL);
+  }
+  assert.equal(api.manualSource(movie.replace('www.', 'play.') + '?utm_source=test').url, movie);
+  for (const url of [hboURL.replace('.com', '.com.evil.test'), hboURL + '/other', hboURL.slice(0, -1),
+    'https://play.hbomax.com/video/watch/' + hboId, 'https://www.hbomax.com/shows']) {
+    assert.equal(api.manualSource(url).generic, true);
+  }
+  const data = JSON.parse(fixture('justwatch.json'));
+  const node = data.data.searchTitles.edges.find(edge => edge.node.objectType === 'SHOW').node;
+  node.offers = [{ standardWebURL: episode }, { preAffiliatedStandardWebURL: hboURL }];
+  const [result] = api.searchResults([{ country: 'DE', data }], { type: 'tv', title: node.content.title });
+  assert.equal(result.sources.length, 1); assert.equal(result.sources[0].url, hboURL);
+  const google = doc(`<a href="${hboURL}"><h3>Watch Example Ferry | HBO Max</h3></a>
+    <a href="${hboURL.replace('/de/en/', '/')}">Duplicate</a><a href="${movie}">Watch Example Film | HBO Max</a>`);
+  assert.deepEqual(Array.from(api.googleResults(google, 'tv'), item => item.title), ['Example Ferry']);
+  assert.deepEqual(Array.from(api.googleResults(google, 'movie'), item => item.title), ['Example Film']);
+  assert.ok(api.googleQueries('Example').some(url => new URL(url).searchParams.get('q') === 'Example hbo max'));
+});
+
+test('JustWatch keeps an alternate HBO Max title link when the first link is playback only', t => {
+  const { api } = environment(t);
+  const movie = 'https://www.hbomax.com/movie/' + hboId;
+  const node = { id: 'fixture-film', objectType: 'MOVIE', content: { title: 'The Example Lighthouse' },
+    offers: [{ standardWebURL: 'https://play.hbomax.com/video/watch/00000000-0000-4000-8000-000000000505',
+      preAffiliatedStandardWebURL: movie + '?ref=test' }] };
+  const data = { data: { searchTitles: { edges: [{ node }] } } };
+  const [result] = api.searchResults([{ country: 'US', data }], { type: 'movie', title: node.content.title });
+  assert.deepEqual(Array.from(result.sources, source => source.url), [movie]);
+});
+
+test('HBO Max reads the matching title, native 16:9 background and portrait without episode artwork', t => {
+  const { api, doc } = environment(t);
+  const page = doc(fixture('hbomax.html')), url = hboURL.replace('/de/en/', '/');
+  const metadata = { title: 'The Night Ferry to Example Island', year: '2019', type: 'TV series' };
+  assert.deepEqual({ ...api.providerMetadata(page, url) }, metadata);
+  for (const [kind, file, orientation] of [['poster', 'poster.jpg', 'portrait'], ['backdrop', 'scene', 'landscape']]) {
+    const assets = api.extract(page, url, kind);
+    assert.equal(assets.length, 1); assert.equal(assets[0].title, metadata.title);
+    assert.equal(assets[0].url, hboCDN + file + '?host=images.example.test&partner=beamcom');
+    assert.equal(assets[0].orientation, orientation);
+  }
+  const movieURL = url.replace('/show/', '/movie/');
+  const script = page.querySelector('#__NEXT_DATA__'), data = JSON.parse(script.textContent);
+  const props = data.props.pageProps;
+  props.canonicalURL = movieURL; props.contentType = 'movie';
+  delete props.mappedData.idref23.images.default;
+  delete props.mappedData.idref23.images['poster-with-logo'];
+  script.textContent = JSON.stringify(data);
+  assert.equal(api.providerMetadata(page, movieURL).type, 'Movie');
+  assert.equal(api.extract(page, movieURL, 'backdrop')[0].url, hboCDN + 'centered.jpg');
+  assert.throws(() => api.extract(page, movieURL, 'poster'), /No title artwork/);
+});
+
+test('HBO Max rejects wrong titles, unrelated images, untrusted CDN URLs and landscape posters', async t => {
+  const { api, doc, w } = environment(t);
+  const html = fixture('hbomax.html'), wrong = hboId.replace(/1$/, '2');
+  for (const page of [doc('<p>Sign in</p>'), doc(html.replace(hboId, wrong)),
+    doc(html.replace('"hbomaxId":"' + hboId, '"hbomaxId":"' + wrong))]) {
+    assert.throws(() => api.extract(page, hboURL, 'poster'), /No title artwork/);
+    assert.throws(() => api.providerMetadata(page, hboURL), /unavailable/);
+  }
+  for (const base of [hboCDN.replace(hboId, wrong), hboCDN.replace('https:', 'http:'),
+    hboCDN.replace('.com/', '.com.evil.test/'), hboCDN.replace('BEAM_LWM_DELIVERABLES', 'other'), 'https://m.media-amazon.com/']) {
+    const page = doc(html.replace(hboCDN + 'poster', base + 'poster'));
+    assert.throws(() => api.extract(page, hboURL, 'poster'), /No title artwork/);
+  }
+  const [poster] = api.extract(doc(html), hboURL, 'poster');
+  w.Image = class { async decode() { this.naturalWidth = 1920; this.naturalHeight = 1080; } };
+  const app = new api.App({}, { cross: async () => new w.Blob(['image']) });
+  await assert.rejects(app.prepare(poster, {}, app.newRequest()), /requested orientation/);
 });
 
 test('direct URLs preserve provider handlers and accept arbitrary web sources', t => {
@@ -1002,6 +1084,22 @@ test('Netflix caches an anonymous background even when the poster is missing and
     const result = helper.stored.get(helper.key);
     assert.equal(result.state, expected);
     if (expected === 'ready') assert.equal(result.assets[0].url, netflixCDN + 'full.jpg?r=abc');
+  }
+});
+
+test('HBO Max reuses the anonymous page for both previews and binds helper replies to the requested title', async t => {
+  const { api, app, calls } = mockApp(t);
+  const reads = [], title = { sources: [api.manualSource(hboURL)] };
+  app.cross = async (url, options) => { reads.push([url, options.anonymous]); return fixture('hbomax.html'); };
+  for (const kind of ['poster', 'backdrop']) {
+    await app.fetchTitle(title, kind);
+    assert.equal(app.results.querySelector('img').alt, 'The Night Ferry to Example Island');
+  }
+  assert.deepEqual(reads, [[hboURL, true]]); assert.ok(calls.every(call => !call.body));
+  for (const [url, expected] of [[hboURL.replace('/de/en/', '/'), 'ready'], [hboURL.replace(/1$/, '2'), 'waiting']]) {
+    const helper = helperPage(t, fixture('hbomax.html'), { url, kind: 'poster' }, hboURL);
+    helper.api.start(); helper.w.document.body.lastElementChild.shadowRoot.querySelector('button').click();
+    assert.equal(helper.stored.get(helper.key).state, expected);
   }
 });
 

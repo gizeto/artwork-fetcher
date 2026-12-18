@@ -85,7 +85,7 @@
   const CACHE_MAX_BYTES = 5 * 1024 * 1024;
   const BLOB_MAX_BYTES = 50 * 1024 * 1024;
   class Cache {
-    constructor() { this.blobs = new Map(); }
+    constructor() { this.images = new Map(); }
     records() {
       const now = Date.now(), records = [];
       for (const key of GM_listValues()) {
@@ -118,22 +118,29 @@
         GM_setValue(storageKey, entry);
       } catch (_) { /* Keep fetching if storage is full or unavailable. */ }
     }
-    getBlob(url) {
-      for (const [key, entry] of this.blobs) if (entry.expires <= Date.now()) this.blobs.delete(key);
-      return this.blobs.get(url)?.blob;
+    getImage(url) {
+      const entry = this.images.get(url);
+      if (entry?.expires > Date.now()) return entry;
+      this.images.delete(url);
     }
-    setBlob(url, blob, signal) {
-      if (signal?.aborted || blob.size > BLOB_MAX_BYTES) return;
-      this.getBlob(url); this.blobs.delete(url);
-      let total = [...this.blobs.values()].reduce((sum, e) => sum + e.blob.size, blob.size);
-      while (total > BLOB_MAX_BYTES) {
-        const key = this.blobs.keys().next().value;
-        total -= this.blobs.get(key).blob.size; this.blobs.delete(key);
+    setImage(url, blob, { width, height }) {
+      if (blob.size > BLOB_MAX_BYTES) return;
+      const now = Date.now();
+      this.images.delete(url);
+      let total = blob.size;
+      for (const [key, entry] of this.images) {
+        if (entry.expires <= now) this.images.delete(key);
+        else total += entry.blob.size;
       }
-      this.blobs.set(url, { blob, expires: Date.now() + CACHE_TTL });
+      for (const [key, entry] of this.images) {
+        if (total <= BLOB_MAX_BYTES) break;
+        this.images.delete(key);
+        total -= entry.blob.size;
+      }
+      this.images.set(url, { blob, width, height, expires: now + CACHE_TTL });
     }
     clear() {
-      this.blobs.clear();
+      this.images.clear();
       try { for (const key of GM_listValues()) if (key.startsWith(CACHE_PREFIX)) GM_deleteValue(key); }
       catch (_) { /* Storage may be disabled. */ }
     }
@@ -231,13 +238,12 @@
     }
     return { url: text, provider: new URL(text).hostname, generic: true, countries: ['Direct link'] };
   }
-  function discoveryLinks(title, target) {
-    const query = target.type === 'tv' ? `${title} tv show online` : [title, target.year, 'online'].filter(Boolean).join(' ');
-    return [['Search Google for streaming options', 'https://www.google.com/search?q=' + encodeURIComponent(query)]];
+  function googleURL(query) { return 'https://www.google.com/search?q=' + encodeURIComponent(query); }
+  function streamingURL(title, target) {
+    return googleURL(target.type === 'tv' ? `${title} tv show online` : [title, target.year, 'online'].filter(Boolean).join(' '));
   }
   function googleQueries(title) {
-    return Object.values(GOOGLE_PROVIDERS).map(provider =>
-      'https://www.google.com/search?q=' + encodeURIComponent(`${title} ${provider}`));
+    return Object.values(GOOGLE_PROVIDERS).map(provider => googleURL(`${title} ${provider}`));
   }
   function sourceIdentity(source) {
     const u = new URL(source.url);
@@ -785,37 +791,6 @@
     if (!blob || blob.type !== 'image/jpeg') throw new Error('JPEG conversion failed.');
     return blob;
   }
-  async function prepare(asset, config, signal, download = (url, signal) => crossRequest(url, { blob: true, signal })) {
-    let best, lastError;
-    for (const url of asset.variants) {
-      if (!(asset.generic ? webURL(url) : isImageURL(url))) continue;
-      try {
-        const original = asset.blob && url === asset.url ? asset.blob : await download(url, signal);
-        const decoded = await decode(original);
-        if ((asset.orientation === 'portrait' && decoded.width >= decoded.height) ||
-          (asset.orientation === 'landscape' && decoded.width <= decoded.height)) {
-          decoded.close(); throw new Error('The source does not provide artwork in the requested orientation.');
-        }
-        if (!best || decoded.width * decoded.height >= best.width * best.height) {
-          best?.close();
-          best = { ...decoded, original, url };
-        } else {
-          decoded.close();
-        }
-      } catch (e) { lastError = e; }
-      if (signal?.aborted) {
-        best?.close();
-        throw new Error('Cancelled.');
-      }
-    }
-    if (!best) throw lastError || new Error('No downloadable artwork.');
-    try {
-      const crop = cropPlan(best.width, best.height, config);
-      if (!crop.valid) throw new Error(`Source ${best.width}×${best.height} is too small after cropping (minimum ${config.minWidth}×${config.minHeight}).`);
-      const blob = await encodeJPEG(best.image, crop);
-      return { blob, crop, sourceWidth: best.width, sourceHeight: best.height, original: best.original, sourceURL: best.url };
-    } finally { best.close(); }
-  }
   function element(tag, text, attrs = {}) {
     const el = root.document.createElement(tag);
     if (text !== null && text !== undefined) el.textContent = text;
@@ -994,12 +969,8 @@
       this.pending = new Map();
       this.assetPreviews = new WeakMap();
       this.decode = deps.decode || decode;
-      this.prepare = deps.prepare || ((asset, config, signal) => prepare(asset, config, signal, (url, active) => this.download(url, active)));
       this.waf = deps.waf || waf;
-      this.kind = 'backdrop';
       this.urls = new Set();
-      this.jobs = [];
-      this.busy = false;
       this.host = element('div', null, { id: 'tmdb-artwork' });
       this.host.style.cssText = 'position:relative;z-index:2147483646';
       this.shadow = this.host.attachShadow({ mode: 'open' });
@@ -1030,38 +1001,63 @@
       try { return await entry.promise; }
       finally { if (this.pending.get(key) === entry) this.pending.delete(key); }
     }
-    async download(url, signal) {
+    async loadImage(url, signal, blob) {
       checkCancelled(signal);
-      const saved = this.cache.getBlob(url); if (saved) return saved;
-      const blob = await this.cross(url, { blob: true, signal });
+      const saved = blob || this.cache.getImage(url)?.blob;
+      const original = saved || await this.cross(url, { blob: true, signal });
       checkCancelled(signal);
-      // Decode before caching so error pages and unsupported files are retried.
-      await this.imageDimensions(url, blob, signal);
-      checkCancelled(signal);
-      this.cache.setBlob(url, blob, signal); return blob;
+      const decoded = await this.decode(original);
+      // Only cache decodable images, never error pages or unsupported files.
+      if (!saved && !signal?.aborted) this.cache.setImage(url, original, decoded);
+      return { ...decoded, url, blob: original };
     }
-    async imageDimensions(url, blob, signal) {
-      const image = await this.decode(blob);
-      const dimensions = { width: image.width, height: image.height };
-      image.close(); checkCancelled(signal);
-      this.cache.set('dimensions:' + url, dimensions, signal);
-      return dimensions;
+    async prepare(asset, config, signal) {
+      let best, lastError;
+      for (const url of asset.variants) {
+        if (!(asset.generic ? webURL(url) : isImageURL(url))) continue;
+        try {
+          const decoded = await this.loadImage(url, signal, url === asset.url ? asset.blob : undefined);
+          if ((asset.orientation === 'portrait' && decoded.width >= decoded.height) ||
+            (asset.orientation === 'landscape' && decoded.width <= decoded.height)) {
+            decoded.close(); throw new Error('The source does not provide artwork in the requested orientation.');
+          }
+          if (!best || decoded.width * decoded.height >= best.width * best.height) {
+            best?.close();
+            best = decoded;
+          } else {
+            decoded.close();
+          }
+        } catch (e) { lastError = e; }
+        if (signal?.aborted) {
+          best?.close();
+          throw new Error('Cancelled.');
+        }
+      }
+      if (!best) throw lastError || new Error('No downloadable artwork.');
+      try {
+        const crop = cropPlan(best.width, best.height, config);
+        if (!crop.valid) throw new Error(`Source ${best.width}×${best.height} is too small after cropping (minimum ${config.minWidth}×${config.minHeight}).`);
+        const blob = await encodeJPEG(best.image, crop);
+        return { blob, crop, sourceWidth: best.width, sourceHeight: best.height, original: best.blob, sourceURL: best.url };
+      } finally { best.close(); }
     }
-    async providerRecord(source, signal) {
-      // Refresh Apple records that older versions cached with tall hero artwork as the poster.
-      return this.cached((source.provider === 'Apple TV' ? 'provider:apple-poster-v2:' : 'provider:') + source.url, signal, async () => {
+    async providerRecord({ provider, url }, signal) {
+      // Older Apple records used tall hero artwork as the poster.
+      const prefix = provider === 'Apple TV' ? 'provider:apple-poster-v2:' : 'provider:';
+      return this.cached(prefix + url, signal, async () => {
         const record = { artwork: {}, errors: {} };
-        const data = source.provider === 'Kanopy' ? await kanopyData(source.url, this.cross, signal) :
-          // Public pages supply title artwork. Signed-in responses can be app shells.
-          parse(await this.cross(source.url, { signal, ...(['Disney+', 'Netflix'].includes(source.provider) ? { anonymous: true } : {}) }));
+        const kanopy = provider === 'Kanopy';
+        const data = kanopy ? await kanopyData(url, this.cross, signal) : parse(await this.cross(url, { signal, anonymous: true }));
         checkCancelled(signal);
         for (const kind of ['backdrop', 'poster']) {
-          try { record.artwork[kind] = source.provider === 'Kanopy' ? kanopyArtwork(data, kind, source.url) :
-            source.provider === 'Apple TV' && kind === 'poster' ? await fetchApplePoster(data, source.url, this.cross, signal) : extract(data, source.url, kind); }
-          catch (e) { record.errors[kind] = e.message; }
+          try {
+            if (kanopy) record.artwork[kind] = kanopyArtwork(data, kind, url);
+            else if (provider === 'Apple TV' && kind === 'poster') record.artwork.poster = await fetchApplePoster(data, url, this.cross, signal);
+            else record.artwork[kind] = extract(data, url, kind);
+          } catch (e) { record.errors[kind] = e.message; }
         }
-        if (source.provider !== 'Kanopy') {
-          try { record.metadata = providerMetadata(data, source.url); } catch (_) { /* Artwork can exist without readable metadata. */ }
+        if (!kanopy) {
+          try { record.metadata = providerMetadata(data, url); } catch (_) { /* Artwork can exist without readable metadata. */ }
         }
         if (!record.metadata && !Object.keys(record.artwork).length) throw new Error(record.errors.backdrop);
         return record;
@@ -1075,7 +1071,10 @@
       const type = contentType || body.type || '';
       if (!/html|xhtml/i.test(type)) {
         try {
-          const decoded = await this.decode(body); decoded.close(); checkCancelled(signal);
+          const decoded = await this.decode(body);
+          decoded.close();
+          checkCancelled(signal);
+          this.cache.setImage(source.url, body, decoded);
           return { image: true, blob: body };
         } catch (e) { checkCancelled(signal); if (/^image\//i.test(type)) throw e; }
       }
@@ -1090,17 +1089,18 @@
       const page = cachedPage || await this.genericPage(source, signal);
       checkCancelled(signal);
       if (page.image) {
-        if (!cachedPage) {
-          this.cache.setBlob(source.url, page.blob, signal);
-          this.cache.set(key, { image: true }, signal);
-        }
-        return [{ url: source.url, variants: [source.url], generic: true, ...(page.blob ? { blob: page.blob } : {}) }];
+        if (!cachedPage) this.cache.set(key, { image: true }, signal);
+        return [{ url: source.url, variants: [source.url], generic: true, blob: page.blob }];
       }
       let best;
       await forEachConcurrent(page.candidates, signal, async url => {
         try {
-          const blob = await this.download(url, signal);
-          const { width, height } = this.cache.get('dimensions:' + url) || await this.imageDimensions(url, blob, signal);
+          let image = this.cache.getImage(url);
+          if (!image) {
+            image = await this.loadImage(url, signal);
+            image.close();
+          }
+          const { width, height, blob } = image;
           checkCancelled(signal);
           if (!(config.kind === 'poster' ? height > width : width > height) || !cropPlan(width, height, config).valid) return;
           const area = width * height, difference = Math.abs(width / height - config.ratioWidth / config.ratioHeight);
@@ -1119,14 +1119,6 @@
       this.controller?.abort();
       this.urls.forEach(url => root.URL.revokeObjectURL(url));
       this.urls.clear();
-      for (const job of this.jobs) {
-        root.clearTimeout(job.timer);
-        root.clearTimeout(job.attentionTimer);
-        job.tab?.close?.();
-        GM_removeValueChangeListener(job.listener);
-        GM_deleteValue(PREFIX + job.id);
-      }
-      this.jobs = [];
     }
     newRequest() {
       this.cleanup();
@@ -1136,7 +1128,7 @@
     shell(title) {
       if (this.busy) return false;
       this.newRequest();
-      this.discovery = null; this.previewing = false;
+      this.preview = null; this.searchView = null;
       this.overlay?.remove();
       this.overlay = element('div', null, { class: 'overlay' });
       this.panel = element('div', null, { class: 'panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': title });
@@ -1160,7 +1152,6 @@
     }
     open() {
       if (!this.shell(`Artwork · ${this.target.title}`)) return;
-      this.kind = 'backdrop';
       this.discovery = element('div'); this.panel.append(this.discovery);
       const row = element('div', null, { class: 'row' });
       const query = element('input', null, { value: this.target.title, 'aria-label': 'Search title' });
@@ -1170,7 +1161,7 @@
       this.status = element('p', '', { class: 'status', role: 'status' }); this.results = element('div', null, { class: 'grid' });
       this.discovery.append(this.status, this.results);
       this.directControls(query);
-      this.search(this.target.title);
+      return this.search(this.target.title);
     }
     artworkButtons(title) {
       return ['backdrop', 'poster'].map(kind => {
@@ -1179,8 +1170,8 @@
       });
     }
     back() {
-      if (this.busy || !this.previewing) return;
-      this.newRequest(); this.previewing = false;
+      if (this.busy || !this.preview) return;
+      this.newRequest();
       this.backButton.hidden = true;
       this.preview.remove(); this.preview = null;
       this.discovery.hidden = false;
@@ -1196,21 +1187,19 @@
       this.searchView.focus?.focus({ preventScroll: true });
     }
     manualGoogle(query) {
-      if (this.busy || this.previewing) return;
+      if (this.busy || this.preview) return;
       return this.googleSearch(query, this.controller.signal, this.results);
     }
     directControls(query) {
       const section = element('details'); section.append(element('summary', 'Find or paste an image or webpage URL'));
       section.append(element('p', 'Paste a provider page, direct image, or webpage. Webpages use the largest suitable image found in their HTML.'));
-      const links = element('div', null, { class: 'row' });
-      const refreshLinks = () => {
-        links.replaceChildren(...discoveryLinks(query.value || this.target.title, this.target).map(([text, url]) => link(text, url)));
-      };
-      query.addEventListener('input', refreshLinks); refreshLinks(); section.append(links);
+      const search = link('Search Google for streaming options', streamingURL(query.value, this.target));
+      query.addEventListener('input', () => { search.href = streamingURL(query.value || this.target.title, this.target); });
+      section.append(search);
       const input = element('input', null, { type: 'url', placeholder: 'https://… image or webpage URL', 'aria-label': 'Image or webpage URL' });
       const kind = element('select', null, { 'aria-label': 'Artwork type' });
       kind.append(element('option', 'Background', { value: 'backdrop' }), element('option', 'Poster', { value: 'poster' }));
-      kind.addEventListener('change', () => { this.kind = kind.value; }); this.directKind = kind;
+      this.directKind = kind;
       const row = element('div', null, { class: 'row' }); const state = element('p', '', { role: 'status' });
       const key = `direct-sources:${this.target.type}:${this.target.id}`;
       const saved = element('div', null, { class: 'row' });
@@ -1236,10 +1225,10 @@
       row.append(input, kind, button('Fetch from URL', fetch)); input.addEventListener('keydown', e => { if (e.key === 'Enter') fetch(); });
       section.append(row, state, saved, button('Forget saved links', () => { if (!this.busy) { GM_deleteValue(key); renderSaved(); } }));
       renderSaved(); if (saved.childElementCount) section.open = true;
-      (this.discovery || this.panel).append(section);
+      this.discovery.append(section);
     }
     async search(query) {
-      if (this.busy || this.previewing) return;
+      if (this.busy || this.preview) return;
       const signal = this.newRequest();
       const { results, status } = this;
       results.replaceChildren();
@@ -1357,45 +1346,41 @@
           state.remove();
         } catch (e) {
           if (signal.aborted) return;
-          this.googleTab(url, grid, context, signal, state, e.message);
+          this.googleTab(url, grid, context, state, e.message);
         }
       }));
       if (!signal.aborted) section.dataset.complete = String(!states.childElementCount);
     }
-    googleTab(url, grid, context, signal, state, initialError) {
+    googleTab(url, grid, context, state, initialError) {
+      const { signal } = context;
       if (signal.aborted || this.busy) return;
-      const id = root.crypto.randomUUID(), key = PREFIX + id;
-      const job = { id, url, mode: 'search', type: this.target.type, expires: Date.now() + TTL, state: 'waiting' };
-      const record = { id }; this.jobs.push(record);
       const query = new URL(url).searchParams.get('q');
-      const destination = new URL(url); destination.hash = 'tmdb-artwork=' + id;
+      const section = grid.closest('.google-section');
+      let tab;
       const closeTab = () => {
-        if (record.tab) { record.tab.onclose = null; record.tab.close?.(); record.tab = null; }
-      };
-      let done = false;
-      const finish = () => {
-        done = true; root.clearTimeout(record.timer); root.clearTimeout(record.attentionTimer);
-        signal.removeEventListener('abort', finish);
-        GM_removeValueChangeListener(record.listener); GM_deleteValue(key); closeTab();
+        if (tab) { tab.onclose = null; tab.close?.(); tab = null; }
       };
       const attention = message => {
-        if (done || signal.aborted) return;
+        if (job.done) return;
         state.replaceChildren(element('span', `${query}: ${message} `), button('Open Google to resolve', () => {
-          if (signal.aborted || done || this.busy) return;
+          if (job.done || this.busy) return;
           closeTab(); openTab(true);
         }));
       };
       const openTab = active => {
         try {
-          record.tab = GM_openInTab(destination.href, { active, insert: true, setParent: true });
-          if (record.tab) record.tab.onclose = () => attention('The search tab closed before returning results.');
+          tab = GM_openInTab(job.href, { active, insert: true, setParent: true });
+          if (tab) tab.onclose = () => attention('The search tab closed before returning results.');
         } catch (e) { attention(e.message); }
       };
-      GM_setValue(key, job);
-      record.listener = GM_addValueChangeListener(key, async (_key, _old, value) => {
-        if (done || signal.aborted || !value || value.id !== id || value.state !== 'ready' || value.expires < Date.now()) return;
-        finish();
+      state.textContent = `${query}: Searching in a background tab…`;
+      const attentionTimer = root.setTimeout(() => attention('No results received yet. Google may require consent or a challenge, or have no matching pages. ' + initialError), 20000);
+      const job = helperRequest({ url, mode: 'search', type: this.target.type }, signal, async value => {
+        root.clearTimeout(attentionTimer);
+        closeTab();
+        if (signal.aborted) return;
         try {
+          if (!value) throw new Error(`${query}: Search expired. Run the search again to retry.`);
           if (!Array.isArray(value.titles)) throw new Error('Invalid Google response.');
           const titles = value.titles.slice(0, 30).map(item => {
             const source = manualSource(item.sources?.[0]?.url);
@@ -1407,37 +1392,24 @@
           await this.renderGoogle(titles, grid, context);
           if (signal.aborted) return;
           state.remove();
-          const section = grid.closest('.google-section');
-          if (section && !signal.aborted) section.dataset.complete = String(!section.querySelector('.google-states').childElementCount);
+          section.dataset.complete = String(!section.querySelector('.google-states').childElementCount);
         } catch (e) {
-          if (!signal.aborted) { state.textContent = e.message; grid.closest('.google-section').dataset.interrupted = 'true'; }
+          if (!signal.aborted) { state.textContent = e.message; section.dataset.interrupted = 'true'; }
         }
       });
-      state.textContent = `${query}: Searching in a background tab…`;
-      record.attentionTimer = root.setTimeout(() => attention('No results received yet. Google may require consent or a challenge, or have no matching pages. ' + initialError), 20000);
-      record.timer = root.setTimeout(() => {
-        state.textContent = `${query}: Search expired. Run the search again to retry.`;
-        grid.closest('.google-section').dataset.interrupted = 'true'; finish();
-      }, TTL);
-      signal.addEventListener('abort', finish, { once: true });
       openTab(false);
     }
-    async config(signal, kind = this.kind) {
-      const html = await this.request(`${this.target.path}/images/${kind === 'backdrop' ? 'backdrops' : 'posters'}/upload`, { signal });
+    async config(kind, signal) {
+      const html = await this.request(`${this.target.path}/images/${kind}s/upload`, { signal });
       return uploadConfig(parse(html), kind, this.target);
     }
-    async fetchTitle(title, kind = this.kind) {
+    async fetchTitle(title, kind) {
       if (this.busy) return;
-      if (this.previewing) this.back();
-      this.kind = kind;
-      if (this.directKind) this.directKind.value = kind;
+      if (this.preview) this.back();
+      this.directKind.value = kind;
       const signal = this.newRequest();
-      if (!this.discovery) {
-        this.discovery = element('div'); this.panel.append(this.discovery);
-        this.discovery.append(this.status, this.results);
-      }
       this.searchView = { results: this.results, status: this.status, scroll: this.panel.scrollTop, focus: this.shadow.activeElement };
-      this.discovery.hidden = true; this.previewing = true;
+      this.discovery.hidden = true;
       this.preview = element('div');
       this.results = element('div', null, { class: 'grid artwork-grid' }); this.status = element('p', '', { class: 'status', role: 'status' });
       this.backButton.hidden = false;
@@ -1448,7 +1420,7 @@
       status.textContent = 'Reading TMDB image limits…';
       let config;
       try {
-        config = await this.config(signal, kind);
+        config = await this.config(kind, signal);
       } catch (e) {
         if (!signal.aborted) status.textContent = e.message;
         return;
@@ -1475,7 +1447,7 @@
           if (signal.aborted) return;
           state.textContent = e.message; state.className = 'error';
           if (source.generic) card.append(link('Open source page', source.url), element('p', 'Try pasting a direct image URL. Pages that require JavaScript are not rendered automatically.'));
-          else card.append(button('Open source tab', event => this.sourceTab(source, card, config, signal, event.currentTarget)));
+          else this.offerSourceTab(source, card, config, signal, state);
         }
       }
     }
@@ -1645,17 +1617,14 @@
       if (restoreFocus && this.imageTrigger?.isConnected) this.imageTrigger.focus({ preventScroll: true });
       this.imageTrigger = null;
     }
-    lock(value) {
-      this.busy = value;
-      for (const control of this.shadow.querySelectorAll('button,input,select')) {
-        if (value) {
-          control.dataset.wasDisabled = String(control.disabled);
-          control.disabled = true;
-        } else {
-          control.disabled = control.dataset.wasDisabled === 'true';
-          delete control.dataset.wasDisabled;
-        }
-      }
+    get busy() { return !!this.lockedControls; }
+    lock() {
+      this.lockedControls = new Set(this.shadow.querySelectorAll('button:enabled,input:enabled,select:enabled'));
+      for (const control of this.lockedControls) control.disabled = true;
+    }
+    unlock() {
+      for (const control of this.lockedControls) control.disabled = false;
+      this.lockedControls = null;
     }
     async language(id, value, config) {
       await this.waf();
@@ -1667,9 +1636,9 @@
     languageRetry(id, value, mediaId, state, kind) {
       const retry = button('Retry language only', async () => {
         if (this.busy) return;
-        this.lock(true);
+        this.lock();
         try {
-          const config = await this.config(undefined, kind);
+          const config = await this.config(kind);
           if (config.mediaId !== mediaId) throw new Error('TMDB returned a different title. Reload the correct gallery.');
           await this.language(id, value, config);
           state.textContent = 'Uploaded; language updated.';
@@ -1677,7 +1646,7 @@
         } catch (e) {
           state.textContent = `Image is already uploaded. Language update failed: ${e.message}`;
         } finally {
-          this.lock(false);
+          this.unlock();
         }
       });
       return retry;
@@ -1690,11 +1659,11 @@
         state.textContent = 'Choose a language tag such as en-US, or xx-XX for no language.';
         return;
       }
-      this.lock(true);
+      this.lock();
       let attempted = false;
       try {
         state.textContent = 'Checking the upload session…';
-        const config = await this.config(undefined, originalConfig.kind);
+        const config = await this.config(originalConfig.kind);
         const { width, height } = prepared.crop;
         const sameForm = config.mediaId === originalConfig.mediaId &&
           config.ratioWidth === originalConfig.ratioWidth && config.ratioHeight === originalConfig.ratioHeight;
@@ -1709,7 +1678,7 @@
         uploadButton.dataset.submitted = 'true';
         const result = uploadResult(await this.request('/image', { body: multipart(prepared.blob, name, config) }));
         state.textContent = result.processing ? 'Uploaded; TMDB is processing the image.' : 'Uploaded successfully.';
-        block.append(link('View TMDB gallery', `${TMDB}${this.target.path}/images/${config.kind === 'backdrop' ? 'backdrops' : 'posters'}`));
+        block.append(link('View TMDB gallery', `${TMDB}${this.target.path}/images/${config.kind}s`));
         if (!result.id) {
           state.textContent += ' The response did not include an image ID; set its language in the gallery.';
           return;
@@ -1722,33 +1691,72 @@
       } catch (e) {
         state.textContent = attempted ? `${e.message} The image may already have reached TMDB. Check the gallery before starting another upload.` : e.message;
       } finally {
-        this.lock(false);
+        this.unlock();
         if (attempted) {
           uploadButton.disabled = true;
           uploadButton.textContent = 'Submission sent';
         }
       }
     }
-    sourceTab(source, card, config, signal, opener) {
-      if (signal.aborted) return;
-      opener.disabled = true;
-      const id = root.crypto.randomUUID(); const key = PREFIX + id;
-      const job = { id, url: source.url, kind: config.kind, expires: Date.now() + TTL, state: 'waiting' };
-      GM_setValue(key, job);
-      const listener = GM_addValueChangeListener(key, async (_key, _old, value) => {
-        if (signal.aborted || !value || value.state !== 'ready' || value.expires < Date.now()) return;
-        GM_removeValueChangeListener(listener); GM_deleteValue(key);
+    offerSourceTab(source, card, config, signal, state) {
+      const receive = async (value, error) => {
+        if (signal.aborted) return;
         try {
-          if (!Array.isArray(value.assets) || value.assets.some(a => !Array.isArray(a.variants) || a.variants.some(u => !isImageURL(u)))) throw new Error('Invalid source response.');
-          await this.addAssets(value.assets, source, card, config, signal);
-        } catch (e) { if (!signal.aborted) card.append(element('p', e.message, { class: 'error' })); }
+          if (!value) throw error || new Error('Request expired. Open a new source tab to retry.');
+          const { assets } = value;
+          if (!Array.isArray(assets) || !assets.length || assets.some(a => !Array.isArray(a?.variants) || a.variants.some(u => !isImageURL(u)))) {
+            throw new Error('Invalid source response.');
+          }
+          state.textContent = 'Loading…';
+          await this.addAssets(assets, source, card, config, signal);
+          state.remove(); opener.remove();
+        } catch (e) {
+          if (signal.aborted) return;
+          state.textContent = e.message; state.className = 'error';
+          if (this.busy) this.lockedControls.add(opener);
+          else opener.disabled = false;
+        }
+      };
+      const opener = button('Open source tab', () => {
+        if (signal.aborted) return;
+        opener.disabled = true;
+        state.className = '';
+        state.textContent = 'In the source tab, resolve any challenge and click “Send artwork to TMDB”. This request expires in 10 minutes.';
+        const job = helperRequest({ url: source.url, kind: config.kind }, signal, receive);
+        try {
+          const tab = GM_openInTab(job.href, { active: true, insert: true, setParent: true });
+          signal.addEventListener('abort', () => tab?.close?.(), { once: true });
+        } catch (e) { job.fail(e); }
       });
-      const url = new URL(source.url); url.hash = 'tmdb-artwork=' + id;
-      const tab = GM_openInTab(url.href, { active: true, insert: true, setParent: true });
-      card.append(element('p', 'In the source tab, resolve any challenge and click “Send artwork to TMDB”. This request expires in 10 minutes.'));
-      const timer = root.setTimeout(() => { if (!signal.aborted) { GM_removeValueChangeListener(listener); GM_deleteValue(key); opener.disabled = false; } }, TTL);
-      this.jobs.push({ id, listener, timer, tab });
+      card.append(opener);
     }
+  }
+  function helperRequest(details, signal, onFinish) {
+    const id = root.crypto.randomUUID(), key = PREFIX + id;
+    const url = new URL(details.url);
+    url.hash = 'tmdb-artwork=' + id;
+    const job = { href: url.href, done: false, fail: error => finish(null, error) };
+    GM_setValue(key, { ...details, id, expires: Date.now() + TTL, state: 'waiting' });
+    const listener = GM_addValueChangeListener(key, (_key, _old, value) => {
+      if (value?.id === id && value.state === 'ready' && value.expires >= Date.now()) return finish(value);
+    });
+    const cancel = () => finish();
+    const timer = root.setTimeout(cancel, TTL);
+    signal.addEventListener('abort', cancel, { once: true });
+    function finish(value, error) {
+      if (job.done) return;
+      job.done = true;
+      signal.removeEventListener('abort', cancel);
+      root.clearTimeout(timer);
+      GM_removeValueChangeListener(listener);
+      GM_deleteValue(key);
+      return onFinish(value, error);
+    }
+    return job;
+  }
+  function waitingJob(key) {
+    const job = GM_getValue(key);
+    if (job?.state === 'waiting' && job.expires >= Date.now()) return job;
   }
   function googleHelper(job, key) {
     // Observe only the request-specific Google page. No artwork fetching or upload.
@@ -1760,8 +1768,7 @@
     const currentSearch = () => root.location.origin === 'https://www.google.com' && root.location.pathname === '/search' &&
       new URL(job.url).searchParams.get('q') === new URL(root.location.href).searchParams.get('q');
     const scan = () => {
-      const current = GM_getValue(key);
-      if (!current || current.state !== 'waiting' || current.expires < Date.now() || !currentSearch()) { stop(); return; }
+      if (!waitingJob(key) || !currentSearch()) { stop(); return; }
       const titles = googleResults(root.document, job.type);
       if (titles.length) { GM_setValue(key, { ...job, state: 'ready', titles }); stop(); }
     };
@@ -1773,16 +1780,11 @@
   function helper() {
     const id = new URLSearchParams(root.location.hash.slice(1)).get('tmdb-artwork');
     if (!id || !/^[a-f\d-]{36}$/i.test(id)) return;
-    const key = PREFIX + id; const job = GM_getValue(key);
+    const key = PREFIX + id, job = waitingJob(key);
     // Providers can redirect a title to a different slug. Keep the job bound to its
     // source origin, a title route, and the unguessable request ID in the fragment.
-    if (!job || job.state !== 'waiting' || job.expires < Date.now() || new URL(job.url).origin !== root.location.origin) return;
-    if (job.mode === 'search') {
-      if (root.location.origin !== 'https://www.google.com' || root.location.pathname !== '/search' ||
-        new URL(job.url).searchParams.get('q') !== new URL(root.location.href).searchParams.get('q')) return;
-      googleHelper(job, key);
-      return;
-    }
+    if (!job || new URL(job.url).origin !== root.location.origin) return;
+    if (job.mode === 'search') return googleHelper(job, key);
     if (!isTitleLink(root.location.href)) return;
     const host = element('div'); host.style.cssText = 'position:relative;z-index:2147483647';
     const shadow = host.attachShadow({ mode: 'open' }); shadow.append(element('style', CSS));
@@ -1791,8 +1793,7 @@
       if (send.disabled) return;
       send.disabled = true;
       try {
-        const current = GM_getValue(key);
-        if (!current || current.state !== 'waiting' || current.expires < Date.now()) throw new Error('Request expired. Open a new source tab from TMDB.');
+        if (!waitingJob(key)) throw new Error('Request expired. Open a new source tab from TMDB.');
         let assets;
         if (provider(root.location.href) === 'Kanopy') {
           assets = await fetchKanopy(root.location.href, job.kind, async (url, options) => {
@@ -1803,10 +1804,9 @@
         } else if (provider(root.location.href) === 'Apple TV' && job.kind === 'poster') {
           assets = await fetchApplePoster(root.document, root.location.href, crossRequest, root.AbortSignal.timeout(30000));
         } else assets = extract(root.document, provider(job.url) === 'Netflix' ? job.url : root.location.href, job.kind);
-        const pending = GM_getValue(key);
-        if (!pending || pending.expires < Date.now()) throw new Error('Request expired. Open a new source tab from TMDB.');
+        if (!waitingJob(key)) throw new Error('Request expired. Open a new source tab from TMDB.');
         GM_setValue(key, { ...job, state: 'ready', assets });
-        state.textContent = 'Artwork sent. Return to TMDB to preview it.'; send.disabled = true;
+        state.textContent = 'Artwork sent. Return to TMDB to preview it.';
       } catch (e) { state.textContent = e.message; send.disabled = false; }
     });
     toolbar.append(send, state); shadow.append(toolbar); root.document.body.append(host);
@@ -1820,7 +1820,7 @@
     if (target && !root.document.getElementById('tmdb-artwork')) new App(target);
   }
   const api = { QUERY, Cache, pageImages, webURL, regions, targetFromPage, exactMatch, provider, canonicalProvider, searchResults, amazonVariants,
-    amazonArtwork, appleArtwork, appleCatalogURL, appleCatalogPoster, fetchApplePoster, disneyArtwork, kanopyAPI, kanopyArtwork, fetchKanopy, manualSource, discoveryLinks, googleQueries, googleResults, cleanGoogleTitle, providerMetadata, crossRequest, extract, uploadConfig, cropPlan, filename, multipart, uploadResult, prepare, App, helper, start };
+    amazonArtwork, appleArtwork, appleCatalogURL, appleCatalogPoster, fetchApplePoster, disneyArtwork, kanopyAPI, kanopyArtwork, fetchKanopy, manualSource, streamingURL, googleQueries, googleResults, cleanGoogleTitle, providerMetadata, crossRequest, extract, uploadConfig, cropPlan, filename, multipart, uploadResult, App, helper, start };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else start();
 })(globalThis);

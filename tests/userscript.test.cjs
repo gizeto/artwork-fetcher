@@ -9,6 +9,10 @@ const fixture = name => fs.readFileSync(path.join(__dirname, 'fixtures', name), 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 const googleQueryCount = 4;
 
+function findButton(root, label) {
+  return [...root.querySelectorAll('button')].find(button => button.textContent === label || button.title === label);
+}
+
 function environment(t, html = '', url = 'https://www.themoviedb.org/movie/990000001-example-movie-four') {
   const dom = new JSDOM(html, { url, runScripts: 'outside-only' });
   const w = dom.window, stored = new Map(), objectURLs = new Map();
@@ -18,14 +22,26 @@ function environment(t, html = '', url = 'https://www.themoviedb.org/movie/99000
   w.GM_setValue = (key, value) => stored.set(key, value);
   w.GM_deleteValue = key => stored.delete(key);
   w.GM_listValues = () => [...stored.keys()];
-  w.GM_addValueChangeListener = () => 1;
-  w.GM_removeValueChangeListener = () => {};
-  w.GM_openInTab = () => ({ close() {} });
+  const tabs = [], listeners = new Map();
+  w.GM_addValueChangeListener = (key, callback) => { listeners.set(key, callback); return key; };
+  w.GM_removeValueChangeListener = key => assert.ok(listeners.delete(key), 'remove each listener once');
+  w.GM_openInTab = (url, options) => {
+    const tab = { url, options, closed: false, close() { this.closed = true; } };
+    tabs.push(tab);
+    return tab;
+  };
   let nextURL = 0;
   w.URL.createObjectURL = blob => { const key = 'blob:test-' + nextURL++; objectURLs.set(key, blob); return key; };
   w.URL.revokeObjectURL = key => objectURLs.delete(key);
   w.eval(source);
-  return { w, api: w.module.exports, stored, objectURLs, doc: html => new w.DOMParser().parseFromString(html, 'text/html') };
+  return { w, api: w.module.exports, stored, objectURLs, tabs, listeners, doc: html => new w.DOMParser().parseFromString(html, 'text/html') };
+}
+
+function helperPage(t, html, job, pageURL = job.url) {
+  const id = '11111111-1111-4111-8111-111111111111', key = 'tmdb-artwork-job:' + id;
+  const env = environment(t, html, pageURL + '#tmdb-artwork=' + id);
+  env.stored.set(key, { ...job, id, state: 'waiting', expires: Date.now() + 60000 });
+  return { ...env, key };
 }
 
 test('detect movie/series pages and galleries; exclude seasons, episodes and unrelated routes', t => {
@@ -184,9 +200,7 @@ test('Apple provider records cache cover posters and preserve background fetchin
 });
 
 test('Apple source-tab helper sends the catalog cover poster without catalog configuration or uploading', async t => {
-  const id = '11111111-1111-4111-8111-111111111111', key = 'tmdb-artwork-job:' + id;
-  const { api, w, stored } = environment(t, appleCatalogPage(), appleCatalogPageURL + '#tmdb-artwork=' + id);
-  stored.set(key, { id, url: appleCatalogPageURL, kind: 'poster', state: 'waiting', expires: Date.now() + 60000 });
+  const { api, w, stored, key } = helperPage(t, appleCatalogPage(), { url: appleCatalogPageURL, kind: 'poster' });
   const calls = [];
   w.GM_xmlhttpRequest = options => {
     calls.push(options);
@@ -201,9 +215,11 @@ test('Apple source-tab helper sends the catalog cover poster without catalog con
   assert.doesNotMatch(JSON.stringify(result), /fixture-anonymous-catalog-config|utsk/);
 });
 
+const kanopyURL = 'https://www.kanopy.com/en/product/justwatch-990000003';
+
 test('Kanopy unwraps native images and selects only the requested title and artwork kind', t => {
   const { api } = environment(t);
-  const url = 'https://www.kanopy.com/en/product/justwatch-990000003?utm_source=justwatch';
+  const url = kanopyURL + '?utm_source=justwatch';
   const data = JSON.parse(fixture('kanopy.json'));
   assert.equal(api.provider(url), 'Kanopy');
   assert.equal(api.kanopyAPI(url), 'https://www.kanopy.com/kapi/videos/alias/justwatch-990000003?webshopId=9');
@@ -332,7 +348,8 @@ test('Netflix accepts a title portrait and avoids treating a later season year a
   const [poster] = api.extract(page, netflixURL, 'poster');
   assert.equal(poster.url, netflixCDN + 'poster.jpg'); assert.equal(poster.orientation, 'portrait');
   w.Image = class { async decode() { this.naturalWidth = 1920; this.naturalHeight = 1080; } };
-  await assert.rejects(api.prepare(poster, {}, new w.AbortController().signal, async () => new w.Blob(['image'])), /requested orientation/);
+  const app = new api.App({}, { cross: async () => new w.Blob(['image']) });
+  await assert.rejects(app.prepare(poster, {}, app.newRequest()), /requested orientation/);
 });
 
 test('Netflix falls back to matching public artwork and rejects untrusted or unrelated images', t => {
@@ -364,9 +381,8 @@ test('direct URLs preserve provider handlers and accept arbitrary web sources', 
   for (const bad of ['javascript:alert(1)', 'file:///tmp/test.jpg', 'data:image/png;base64,AA', 'https://user:password@tv.apple.com/us/movie/test/umc.cmc.123']) {
     assert.throws(() => api.manualSource(bad));
   }
-  const links = api.discoveryLinks('Example, I Love You', { type: 'movie', year: '2025' });
-  assert.equal(links.length, 1);
-  assert.equal(new URL(links[0][1]).searchParams.get('q'), 'Example, I Love You 2025 online');
+  const urlWithYear = api.streamingURL('Example, I Love You', { type: 'movie', year: '2025' });
+  assert.equal(new URL(urlWithYear).searchParams.get('q'), 'Example, I Love You 2025 online');
   assert.equal(api.manualSource('https://example.test/image?size=large&signature=abc,').url, 'https://example.test/image?size=large&signature=abc,');
   assert.equal(api.manualSource('https://tv.apple.com/us/search?term=test').generic, true);
   assert.equal(api.manualSource('https://watch.amazon.com/detail?gti=amzn1.dv.gti.abc-123').url, 'https://www.amazon.com/gp/video/detail/amzn1.dv.gti.abc-123');
@@ -426,27 +442,30 @@ function mockApp(t, customRequest) {
   const request = async (url, options = {}) => {
     calls.push({ url, ...options });
     if (customRequest) { const custom = await customRequest(url, options); if (custom !== undefined) return custom; }
-    if (url.endsWith('/upload')) return fixture('movie-poster.html');
+    if (url.endsWith('/backdrops/upload')) return fixture('tv-backdrop.html').replace('TvSeries', 'Movie');
+    if (url.endsWith('/posters/upload')) return fixture('movie-poster.html');
     if (url === '/image') return JSON.parse(fixture('upload-response.json'));
     return { success: true };
   };
   const target = api.targetFromPage(w.document, w.location.href);
-  const app = new api.App(target, { request, waf: async () => {}, cross: async () => JSON.stringify(JSON.parse(fixture('justwatch.json'))),
-    prepare: async (asset, config) => ({ blob: new w.Blob(['jpeg'], { type: 'image/jpeg' }),
-      crop: api.cropPlan(2000, 3000, config || api.uploadConfig(env.doc(fixture('movie-poster.html')), 'poster', target)),
-      original: new w.Blob(['source'], { type: 'image/avif' }), sourceURL: asset.url, sourceWidth: 2000, sourceHeight: 3000 }) });
+  const app = new api.App(target, { request, waf: async () => {}, cross: async () => fixture('justwatch.json') });
+  const posterConfig = api.uploadConfig(env.doc(fixture('movie-poster.html')), 'poster', target);
+  app.prepare = async (asset, config = posterConfig) => ({
+    blob: new w.Blob(['jpeg'], { type: 'image/jpeg' }), crop: api.cropPlan(2000, 3000, config),
+    original: new w.Blob(['source'], { type: 'image/avif' }), sourceURL: asset.url, sourceWidth: 2000, sourceHeight: 3000,
+  });
   t.after(() => app.cleanup());
-  app.shell('Test'); app.kind = 'poster';
-  app.results = w.document.createElement('div'); app.status = w.document.createElement('p'); app.panel.append(app.results, app.status);
-  return { ...env, app, calls };
+  const search = t.mock.method(app, 'search', () => {});
+  app.open();
+  search.mock.restore();
+  return { ...env, app, calls, posterConfig };
 }
 
 async function addPreview(env) {
-  const { app, api, doc, w } = env;
+  const { app, posterConfig, w } = env;
   const card = w.document.createElement('div'); app.results.append(card);
-  const config = api.uploadConfig(doc(fixture('movie-poster.html')), 'poster', app.target);
-  await app.addAssets([{ title: 'Test image', url: 'https://m.media-amazon.com/test.jpg', variants: [] }], {}, card, config, app.controller.signal);
-  return [...card.querySelectorAll('button')].find(b => b.textContent === 'Upload this image');
+  await app.addAssets([{ title: 'Test image', url: 'https://m.media-amazon.com/test.jpg', variants: [] }], {}, card, posterConfig, app.controller.signal);
+  return findButton(card, 'Upload this image');
 }
 
 test('Save original keeps the chosen source bytes and format separate from the preview JPEG', async t => {
@@ -515,7 +534,7 @@ async function cropPreview(t, width, height) {
   };
   w.HTMLCanvasElement.prototype.getContext = () => ({ fillRect() {}, drawImage(...args) { draws.push(args); } });
   w.HTMLCanvasElement.prototype.toBlob = callback => callback(new w.Blob([new Uint8Array(2048)], { type: 'image/jpeg' }));
-  const button = text => [...app.shadow.querySelectorAll('button')].find(b => b.textContent === text || b.title === text);
+  const button = text => findButton(app.shadow, text);
   const edit = async () => {
     button('Adjust crop').click(); await tick();
     const frame = app.viewer.querySelector('.crop-frame');
@@ -555,7 +574,7 @@ test('dragging a poster crop updates the preview, JPEG download and confirmed up
   app.results.querySelector('.artwork-image').click();
   assert.equal(app.viewer.querySelector('img').src, jpeg.href); app.closeImage();
   assert.equal(calls.length, 0);
-  upload.click(); await tick(); await tick();
+  upload.click(); await tick();
   const file = calls.find(call => call.url === '/image').body.get('upload_files');
   assert.equal(file.name, jpeg.download); assert.equal(file.size, objectURLs.get(jpeg.href).size);
   app.close.click(); assert.equal(objectURLs.size, 0);
@@ -735,9 +754,9 @@ test('isolating popup keyboard events preserves Enter actions in search and prov
   queries.length = 0;
 
   const search = app.panel.querySelector('[aria-label="Search title"]');
-  search.value = 'A Night to Regret';
+  search.value = 'Example Movie Five';
   search.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, composed: true }));
-  assert.deepEqual(queries, ['A Night to Regret']);
+  assert.deepEqual(queries, ['Example Movie Five']);
 
   const provider = app.panel.querySelector('[aria-label="Image or webpage URL"]');
   provider.value = 'https://www.amazon.com/gp/video/detail/TESTMOVIE2';
@@ -756,7 +775,7 @@ test('preview is local; only a confirmation click uploads; double-click cannot d
   const upload = await addPreview(env);
   assert.equal(calls.length, 0);
   upload.click(); upload.click();
-  await tick(); await tick();
+  await tick();
   assert.equal(calls.filter(c => c.url === '/image').length, 1);
   assert.equal(calls.filter(c => c.url.endsWith('/language')).length, 1);
   assert.equal(calls.find(c => c.url === '/image').body.get('upload_files').type, 'image/jpeg');
@@ -774,14 +793,14 @@ test('complete search-to-preview UI keeps successful regions and waits for uploa
     }
     return fixture('apple.html');
   };
-  app.open(); await tick(); await tick();
+  await app.open();
   assert.match(app.status.textContent, /US: Search temporarily unavailable/);
   const fetchButton = [...app.results.querySelectorAll('button')].find(b => b.textContent === 'Fetch poster' && !b.disabled);
-  assert.ok(fetchButton); fetchButton.click(); await tick(); await tick();
+  assert.ok(fetchButton); fetchButton.click(); await tick();
   assert.equal(app.results.querySelectorAll('img').length, 1);
   assert.equal(calls.filter(c => c.body).length, 0);
-  const upload = [...app.results.querySelectorAll('button')].find(b => b.textContent === 'Upload this image');
-  upload.click(); await tick(); await tick();
+  const upload = findButton(app.results, 'Upload this image');
+  upload.click(); await tick();
   assert.equal(calls.filter(c => c.url === '/image').length, 1);
 });
 
@@ -794,7 +813,7 @@ test('one failed provider does not discard another provider preview', async t =>
   await app.fetchTitle({ sources: [
     { provider: 'Apple TV', countries: ['GB'], url: 'https://tv.apple.com/gb/movie/fixture/umc.cmc.fixturemovieone' },
     { provider: 'Amazon', countries: ['US'], url: 'https://www.amazon.com/gp/video/detail/test' },
-  ] });
+  ] }, 'poster');
   assert.equal(app.results.querySelectorAll('img').length, 1);
   assert.match(app.results.textContent, /Provider blocked/);
   assert.match(app.results.textContent, /Open source tab/);
@@ -826,9 +845,8 @@ test('identical artwork URLs across Amazon regions prepare once and share one ca
 });
 
 test('overlapping source responses share preparation while distinct URLs and artwork kinds remain separate', async t => {
-  const { app, w, api, doc } = mockApp(t);
+  const { app, w, posterConfig: config } = mockApp(t);
   const signal = app.controller.signal;
-  const config = api.uploadConfig(doc(fixture('movie-poster.html')), 'poster', app.target);
   const asset = { title: 'Shared', url: 'https://m.media-amazon.com/shared.jpg', variants: ['https://m.media-amazon.com/shared.jpg'] };
   const sources = [
     { provider: 'Amazon', countries: ['US'], url: 'https://www.amazon.com/gp/video/detail/TESTMOVIE1' },
@@ -854,8 +872,7 @@ test('overlapping source responses share preparation while distinct URLs and art
 });
 
 test('failed image preparation does not prevent another region from retrying the same URL', async t => {
-  const { app, w, api, doc } = mockApp(t);
-  const config = api.uploadConfig(doc(fixture('movie-poster.html')), 'poster', app.target);
+  const { app, w, posterConfig: config } = mockApp(t);
   const asset = { url: 'https://m.media-amazon.com/retry.jpg', variants: ['https://m.media-amazon.com/retry.jpg'] };
   const card = w.document.createElement('div'); app.results.append(card);
   const originalPrepare = app.prepare;
@@ -870,7 +887,7 @@ test('Kanopy performs an anonymous visitor handshake and retains the upload conf
   const env = mockApp(t); const { app, calls } = env;
   const reads = [];
   app.cross = async (url, options) => { reads.push({ url, options }); return fixture(url.endsWith('/handshake') ? 'kanopy-handshake.json' : 'kanopy.json'); };
-  await app.fetchTitle({ sources: [app.target && env.api.manualSource('https://www.kanopy.com/en/product/justwatch-990000003')] });
+  await app.fetchTitle({ sources: [env.api.manualSource(kanopyURL)] }, 'poster');
   assert.equal(reads.length, 2); assert.ok(reads.every(r => r.options.anonymous));
   assert.match(reads[0].url, /\/kapi\/handshake$/);
   assert.equal(reads[0].options.headers.Authorization, undefined);
@@ -881,9 +898,9 @@ test('Kanopy performs an anonymous visitor handshake and retains the upload conf
   assert.equal(calls.filter(c => c.body).length, 0);
 });
 
-test('Disney+ reuses both artwork kinds and source helpers return native artwork without uploading', async t => {
-  const { app, api, calls, w, doc } = mockApp(t, url => url.includes('/backdrops/upload') ?
-    fixture('tv-backdrop.html').replace('TvSeries', 'Movie') : undefined); let reads = 0;
+test('Disney+ reuses both artwork kinds without uploading', async t => {
+  const { app, api, calls } = mockApp(t);
+  let reads = 0;
   app.cross = async (_url, options) => { reads++; assert.equal(options.anonymous, true); return fixture('disney.html'); };
   const title = { sources: [api.manualSource(disneyURL)] };
   await app.fetchTitle(title, 'poster');
@@ -891,27 +908,72 @@ test('Disney+ reuses both artwork kinds and source helpers return native artwork
   app.back(); await app.fetchTitle(title, 'backdrop');
   assert.equal(app.results.querySelectorAll('img').length, 1); assert.equal(reads, 1);
   assert.equal(calls.filter(c => c.body).length, 0);
-  const id = '11111111-1111-4111-8111-111111111111', key = 'tmdb-artwork-job:' + id;
-  const helper = environment(t, fixture('disney.html'), disneyURL + '#tmdb-artwork=' + id);
-  helper.w.GM_xmlhttpRequest = () => { throw new Error('Source helpers must not upload'); };
-  helper.stored.set(key, { id, url: disneyURL, kind: 'poster', state: 'waiting', expires: Date.now() + 60000 });
-  helper.api.start(); helper.w.document.body.lastElementChild.shadowRoot.querySelector('button').click();
+});
+
+test('a provider tab returns native Disney+ artwork only to the requesting preview', async t => {
+  const { app, api, calls, stored, tabs, listeners } = mockApp(t);
+  app.cross = async () => { throw new Error('Provider blocked'); };
+  await app.fetchTitle({ sources: [api.manualSource(disneyURL)] }, 'poster');
+  findButton(app.results, 'Open source tab').click();
+  const [[key, receive]] = listeners;
+  const helper = environment(t, fixture('disney.html'), tabs[0].url);
+  helper.stored.set(key, stored.get(key));
+  helper.api.start();
+  helper.w.document.body.lastElementChild.shadowRoot.querySelector('button').click();
   const result = helper.stored.get(key);
   assert.equal(result.state, 'ready'); assert.equal(result.assets.length, 1);
   assert.match(result.assets[0].url, /22222222-0000/); assert.doesNotMatch(result.assets[0].url, /width=|aspectRatio=/);
-  // The receiving TMDB tab must accept Disney's CDN through the same helper validation as other providers.
-  const listeners = new Map(); let prepared;
-  const signal = app.newRequest();
-  const prepare = app.prepare;
-  app.prepare = async asset => { prepared = asset; return prepare(asset); };
-  w.GM_addValueChangeListener = (jobKey, callback) => { listeners.set(jobKey, callback); return 99; };
-  const card = w.document.createElement('div'); app.results.append(card);
-  const config = api.uploadConfig(doc(fixture('movie-poster.html')), 'poster', app.target);
-  const opener = w.document.createElement('button');
-  app.sourceTab(title.sources[0], card, config, signal, opener);
-  const [jobKey, callback] = [...listeners][0];
-  await callback(jobKey, null, result);
-  assert.match(prepared.url, /22222222-0000/); assert.equal(calls.filter(c => c.body).length, 0);
+  await receive(key, null, { ...result, id: 'another-request' });
+  assert.equal(app.results.querySelector('img'), null);
+  await receive(key, null, result);
+  assert.equal(app.results.querySelector('img').alt, result.assets[0].title);
+  assert.doesNotMatch(app.results.textContent, /Provider blocked|Open source tab|resolve any challenge/);
+  assert.equal(listeners.size, 0); assert.equal(stored.has(key), false);
+  assert.equal(calls.filter(c => c.body).length, 0);
+});
+
+test('a provider tab that cannot open releases its request and allows retry', async t => {
+  const { app, api, w, stored, listeners } = mockApp(t);
+  app.cross = async () => { throw new Error('Provider blocked'); };
+  w.GM_openInTab = () => { throw new Error('Tab unavailable'); };
+  await app.fetchTitle({ sources: [api.manualSource(disneyURL)] }, 'poster');
+  const opener = findButton(app.results, 'Open source tab');
+  opener.click();
+  assert.match(app.results.textContent, /Tab unavailable/);
+  assert.equal(opener.disabled, false);
+  assert.equal(listeners.size, 0); assert.equal(stored.size, 0);
+});
+
+test('a source timeout during another upload allows retry after unlock and ignores late replies', async t => {
+  let finishUpload;
+  const { app, api, w, stored, listeners } = mockApp(t, async url => {
+    if (url === '/image') await new Promise(resolve => { finishUpload = resolve; });
+  });
+  app.cross = async url => {
+    if (url === disneyURL) throw new Error('Provider blocked');
+    return fixture('apple.html');
+  };
+  await app.fetchTitle({ sources: [api.manualSource(disneyURL), api.manualSource(appleCatalogPageURL)] }, 'poster');
+  const opener = findButton(app.results, 'Open source tab');
+  let expire;
+  w.setTimeout = callback => { expire = callback; };
+  opener.click();
+  const [[key, receive]] = listeners;
+  const reply = { ...stored.get(key), state: 'ready', assets: [{ variants: ['https://untrusted.test/poster'] }] };
+  await receive(key, null, reply);
+  assert.match(app.results.textContent, /Invalid source response/);
+  assert.equal(opener.disabled, false);
+  opener.click();
+  const [[retryKey, retry]] = listeners;
+  const late = { ...stored.get(retryKey), state: 'ready', assets: [{ variants: ['https://m.media-amazon.com/late.jpg'] }] };
+  findButton(app.results, 'Upload this image').click(); await tick();
+  expire();
+  assert.match(app.results.textContent, /Request expired/);
+  assert.equal(opener.disabled, true);
+  finishUpload(); await tick();
+  assert.equal(opener.disabled, false);
+  await retry(retryKey, null, late);
+  assert.equal(listeners.size, 0); assert.equal(app.results.querySelectorAll('img').length, 1);
 });
 
 test('Disney+ rejects a landscape social asset as a poster and releases its decoded image', async t => {
@@ -919,13 +981,13 @@ test('Disney+ rejects a landscape social asset as a poster and releases its deco
   w.Image = class { async decode() { this.naturalWidth = 3840; this.naturalHeight = 2160; } };
   const asset = api.disneyArtwork(doc(fixture('disney.html')), 'poster', disneyURL)[0];
   const config = api.uploadConfig(doc(fixture('movie-poster.html')), 'poster', { type: 'movie' });
-  await assert.rejects(api.prepare(asset, config, new w.AbortController().signal, async () => new w.Blob(['image'])), /requested orientation/);
+  const app = new api.App({}, { cross: async () => new w.Blob(['image']) });
+  await assert.rejects(app.prepare(asset, config, app.newRequest()), /requested orientation/);
   assert.equal(objectURLs.size, 0);
 });
 
 test('Netflix caches an anonymous background even when the poster is missing and keeps helpers bound to the title', async t => {
-  const { api, app, calls } = mockApp(t, url => url.includes('/backdrops/upload') ?
-    fixture('tv-backdrop.html').replace('TvSeries', 'Movie') : undefined);
+  const { api, app, calls } = mockApp(t);
   const reads = [], title = { sources: [api.manualSource(netflixURL)] };
   app.cross = async (url, options) => { reads.push([url, options.anonymous]); return fixture('netflix.html'); };
   await app.fetchTitle(title, 'poster');
@@ -934,12 +996,10 @@ test('Netflix caches an anonymous background even when the poster is missing and
   assert.equal(app.results.querySelector('img').alt, 'Fixture Drama');
   assert.deepEqual(reads, [[netflixURL, true]]); assert.ok(calls.every(call => !call.body));
 
-  const id = '11111111-1111-4111-8111-111111111111', key = 'tmdb-artwork-job:' + id;
   for (const [url, expected] of [[netflixURL.replace('/de-en/', '/'), 'ready'], [netflixURL + '1', 'waiting']]) {
-    const helper = environment(t, fixture('netflix.html'), netflixURL + '#tmdb-artwork=' + id);
-    helper.stored.set(key, { id, url, kind: 'backdrop', state: 'waiting', expires: Date.now() + 60000 });
+    const helper = helperPage(t, fixture('netflix.html'), { url, kind: 'backdrop' }, netflixURL);
     helper.api.start(); helper.w.document.body.lastElementChild.shadowRoot.querySelector('button').click();
-    const result = helper.stored.get(key);
+    const result = helper.stored.get(helper.key);
     assert.equal(result.state, expected);
     if (expected === 'ready') assert.equal(result.assets[0].url, netflixCDN + 'full.jpg?r=abc');
   }
@@ -948,12 +1008,12 @@ test('Netflix caches an anonymous background even when the poster is missing and
 test('direct URL UI fetches and remembers a source even if JustWatch returns nothing', async t => {
   const env = mockApp(t); const { app, stored, calls } = env;
   app.cross = async url => url.includes('justwatch') ? '{"data":{"searchTitles":{"edges":[]}}}' : fixture('apple-unavailable.html');
-  app.open(); await tick();
+  await app.open();
   const input = app.panel.querySelector('[aria-label="Image or webpage URL"]');
   input.value = 'https://tv.apple.com/us/movie/example-i-love-you/umc.cmc.fixturemovietwo';
   app.directKind.value = 'poster';
-  [...app.panel.querySelectorAll('button')].find(b => b.textContent === 'Fetch from URL').click();
-  await tick(); await tick();
+  findButton(app.panel, 'Fetch from URL').click();
+  await tick();
   assert.equal(app.results.querySelectorAll('img').length, 1);
   assert.equal(stored.get('direct-sources:movie:990000001')[0], input.value);
   assert.equal(calls.filter(c => c.body).length, 0);
@@ -962,19 +1022,16 @@ test('direct URL UI fetches and remembers a source even if JustWatch returns not
 
 test('Kanopy API denial offers a source tab; helper sends only artwork metadata using same-origin fetch', async t => {
   const env = mockApp(t); env.app.cross = async () => { throw new Error('Source returned HTTP 401.'); };
-  await env.app.fetchTitle({ sources: [env.api.manualSource('https://www.kanopy.com/en/product/justwatch-990000003')] });
+  await env.app.fetchTitle({ sources: [env.api.manualSource(kanopyURL)] }, 'poster');
   assert.match(env.app.results.textContent, /Open source tab/);
   assert.equal(env.calls.filter(c => c.body).length, 0);
-  const id = '11111111-1111-4111-8111-111111111111';
-  const url = 'https://www.kanopy.com/en/product/justwatch-990000003';
-  const helper = environment(t, '', url + '#tmdb-artwork=' + id);
-  helper.stored.set('tmdb-artwork-job:' + id, { id, url, kind: 'poster', state: 'waiting', expires: Date.now() + 60000 });
+  const helper = helperPage(t, '', { url: kanopyURL, kind: 'poster' });
   const reads = [];
   helper.w.fetch = async (url, options) => { reads.push({ url, options }); return { ok: true, text: async () => fixture(url.endsWith('/handshake') ? 'kanopy-handshake.json' : 'kanopy.json') }; };
   helper.api.helper(); helper.w.document.body.lastElementChild.shadowRoot.querySelector('button').click(); await tick();
   assert.equal(reads.length, 2); assert.equal(reads[0].options.credentials, 'same-origin');
   assert.equal(reads[1].options.headers.Authorization, 'Bearer synthetic-visitor-token');
-  const result = helper.stored.get('tmdb-artwork-job:' + id);
+  const result = helper.stored.get(helper.key);
   assert.equal(result.state, 'ready'); assert.match(result.assets[0].url, /static-assets.kanopy.com/);
   assert.equal(result.video, undefined); assert.equal(result.cookies, undefined);
   assert.doesNotMatch(JSON.stringify(result), /synthetic-visitor-token/);
@@ -982,15 +1039,14 @@ test('Kanopy API denial offers a source tab; helper sends only artwork metadata 
 
 test('Kanopy validates initialization, uses the returned region, and stops on cancellation', async t => {
   const { api, w } = environment(t);
-  const url = 'https://www.kanopy.com/en/product/justwatch-990000003';
   let calls = 0;
-  await assert.rejects(api.fetchKanopy(url, 'poster', async () => { calls++; return '{}'; }), /initialization failed/);
+  await assert.rejects(api.fetchKanopy(kanopyURL, 'poster', async () => { calls++; return '{}'; }), /initialization failed/);
   assert.equal(calls, 1);
   const controller = new w.AbortController();
-  await assert.rejects(api.fetchKanopy(url, 'poster', async () => {
+  await assert.rejects(api.fetchKanopy(kanopyURL, 'poster', async () => {
     controller.abort(); return fixture('kanopy-handshake.json');
   }, controller.signal), /Cancelled/);
-  await api.fetchKanopy(url, 'poster', async (url, options) => {
+  await api.fetchKanopy(kanopyURL, 'poster', async (url, options) => {
     if (url.endsWith('/handshake')) return JSON.stringify({ jwt: 'fake', webshopId: 12 });
     assert.match(url, /webshopId=12$/); assert.equal(options.headers.Authorization, 'Bearer fake');
     return fixture('kanopy.json');
@@ -1123,7 +1179,7 @@ test('Google fallback handles empty or unrelated JustWatch matches and requires 
   await app.search('Example, I Love You');
   assert.equal(reads.filter(url => url.includes('google.com')).length, 2 * googleQueryCount);
   const apple = [...app.results.querySelectorAll('.google-card')].find(card => card.querySelector('.google-meta')?.textContent.includes('Apple TV'));
-  [...apple.querySelectorAll('button')].find(b => b.textContent === 'Fetch poster').click(); await tick(); await tick();
+  findButton(apple, 'Fetch poster').click(); await tick();
   assert.equal(app.results.querySelectorAll('img').length, 1);
   assert.equal(calls.filter(c => c.body).length, 0);
 });
@@ -1161,17 +1217,12 @@ test('Google errors retain readable results; closing aborts late search output',
 });
 
 test('Google background exchange is automatic, request-specific, closes tabs, and never uploads artwork', async t => {
-  const env = mockApp(t); const { app, w, stored, calls } = env;
-  const tabs = [], listeners = new Map();
-  w.GM_openInTab = (url, options) => {
-    const tab = { url, options, closed: false, close() { this.closed = true; } }; tabs.push(tab); return tab;
-  };
-  w.GM_addValueChangeListener = (key, callback) => { listeners.set(key, callback); return listeners.size; };
+  const { app, stored, calls, tabs, listeners } = mockApp(t);
   app.cross = async () => '{}'; await app.search('Example, I Love You');
-  assert.equal(app.jobs.length, googleQueryCount); assert.equal(tabs.length, googleQueryCount);
+  assert.equal(listeners.size, googleQueryCount); assert.equal(tabs.length, googleQueryCount);
   assert.ok(tabs.every(tab => !tab.options.active));
   const opened = tabs[0].url;
-  const key = [...stored.keys()].find(k => k.startsWith('tmdb-artwork-job:'));
+  const [key] = listeners.keys();
   const helper = environment(t, fixture('google.html') + '<a href="https://www.netflix.com/title/990000004">Example | Netflix</a>', opened);
   helper.stored.set(key, stored.get(key)); helper.api.start();
   const result = helper.stored.get(key);
@@ -1187,41 +1238,44 @@ test('Google background exchange is automatic, request-specific, closes tabs, an
   const wrong = environment(t, fixture('google.html'), opened.replace('Example', 'Different'));
   wrong.stored.set(key, { ...result, state: 'waiting' }); wrong.api.helper();
   assert.equal(wrong.stored.get(key).state, 'waiting');
-  app.close.click(); assert.equal(tabs[1].closed, true); assert.equal(stored.has(key), false);
+  const [[lateKey, lateReply]] = listeners;
+  const lateResult = { ...result, id: stored.get(lateKey).id };
+  app.close.click();
+  assert.ok(tabs.every(tab => tab.closed)); assert.equal(listeners.size, 0);
+  assert.equal(stored.has(key), false); assert.equal(stored.has(lateKey), false);
   const before = app.results.textContent;
-  [...listeners.values()][1]('unused', null, result); assert.equal(app.results.textContent, before);
+  await lateReply(lateKey, null, lateResult);
+  assert.equal(app.results.textContent, before);
 });
 
 test('Google helper collects delayed results without a click and ignores cancelled or changed searches', async t => {
-  const id = '11111111-1111-4111-8111-111111111111', key = 'tmdb-artwork-job:' + id;
   const url = 'https://www.google.com/search?q=Example';
-  for (const scenario of ['results', 'cancel', 'navigate']) {
-    const env = environment(t, '<p>Loading…</p>', url + '#tmdb-artwork=' + id);
-    env.stored.set(key, { id, url, mode: 'search', type: 'movie', state: 'waiting', expires: Date.now() + 60000 });
-    env.api.start();
-    if (scenario === 'cancel') env.stored.delete(key);
-    if (scenario === 'navigate') env.w.history.replaceState(null, '', '/search?q=SomethingElse');
-    env.w.document.body.innerHTML = fixture('google.html');
-    await new Promise(resolve => setTimeout(resolve, 300));
-    assert.equal(env.stored.get(key)?.state, scenario === 'results' ? 'ready' : scenario === 'cancel' ? undefined : 'waiting');
+  for (const [scenario, expected] of [['results', 'ready'], ['cancel', undefined], ['navigate', 'waiting']]) {
+    const { api, w, key, stored } = helperPage(t, '<p>Loading…</p>', { url, mode: 'search', type: 'movie' });
+    let scan;
+    w.setTimeout = callback => { scan = callback; };
+    api.start();
+    if (scenario === 'cancel') stored.delete(key);
+    if (scenario === 'navigate') w.history.replaceState(null, '', '/search?q=SomethingElse');
+    w.document.body.innerHTML = fixture('google.html');
+    await tick(); // Let the mutation observer schedule its scan.
+    scan();
+    assert.equal(stored.get(key)?.state, expected);
   }
 });
 
 test('Google attention recovery opens only on request, and pending background tabs expire', async t => {
-  const { app, w, stored, calls } = mockApp(t);
-  const timers = [], tabs = [];
+  const { app, w, stored, calls, tabs, listeners } = mockApp(t);
+  const timers = [];
   w.setTimeout = (fn, delay) => { timers.push({ fn, delay }); return timers.length; };
   w.clearTimeout = () => {};
-  w.GM_openInTab = (url, options) => {
-    const tab = { options, closed: false, close() { this.closed = true; } }; tabs.push(tab); return tab;
-  };
   app.cross = async () => '{}'; await app.search('Example');
   assert.ok(tabs.every(tab => !tab.options.active));
   timers.find(timer => timer.delay === 20000).fn();
-  const recover = [...app.results.querySelectorAll('button')].find(b => b.textContent === 'Open Google to resolve');
+  const recover = findButton(app.results, 'Open Google to resolve');
   assert.ok(recover); recover.click(); assert.equal(tabs[0].closed, true); assert.equal(tabs.at(-1).options.active, true);
   timers.filter(timer => timer.delay === 600000).forEach(timer => timer.fn());
-  assert.ok(tabs.every(tab => tab.closed)); assert.equal(stored.size, 0);
+  assert.ok(tabs.every(tab => tab.closed)); assert.equal(stored.size, 0); assert.equal(listeners.size, 0);
   recover.click(); assert.equal(tabs.length, googleQueryCount + 1); assert.equal(calls.length, 0);
 });
 
@@ -1237,7 +1291,7 @@ test('exact-match highlighting requires the TMDB title and known year; popup use
     { node: { id: '1', objectType: 'MOVIE', content: { title: 'EXAMPLE MOVIE, FOUR!', originalReleaseYear: 2026 }, offers: [] } },
     { node: { id: '2', objectType: 'MOVIE', content: { title: 'Example Movie Four', originalReleaseYear: 2025 }, offers: [] } },
   ] } } });
-  app.open(); await tick();
+  await app.open();
   const details = app.panel.querySelector('details');
   assert.ok(app.results.compareDocumentPosition(details) & w.Node.DOCUMENT_POSITION_FOLLOWING);
   assert.equal(app.results.querySelectorAll('.exact-match').length, 1);
@@ -1262,7 +1316,7 @@ test('closing a preview and cancelling search never upload', async t => {
 
 test('ambiguous upload failure cannot be retried with the same confirmation', async t => {
   const env = mockApp(t, async url => { if (url === '/image') throw new Error('Timed out'); });
-  const upload = await addPreview(env); upload.click(); await tick(); await tick(); upload.click();
+  const upload = await addPreview(env); upload.click(); await tick(); upload.click();
   assert.equal(env.calls.filter(c => c.url === '/image').length, 1);
   assert.match(env.app.panel.textContent, /may already have reached TMDB/);
   assert.equal(upload.disabled, true);
@@ -1271,15 +1325,15 @@ test('ambiguous upload failure cannot be retried with the same confirmation', as
 test('language-only retry never sends the image again', async t => {
   let failures = 2;
   const env = mockApp(t, async url => { if (url.endsWith('/language') && failures-- > 0) throw new Error('Language offline'); });
-  const upload = await addPreview(env); upload.click(); await tick(); await tick();
-  const retry = [...env.app.panel.querySelectorAll('button')].find(b => b.textContent === 'Retry language only');
-  assert.ok(retry); retry.click(); await tick(); await tick();
+  const upload = await addPreview(env); upload.click(); await tick();
+  const retry = findButton(env.app.panel, 'Retry language only');
+  assert.ok(retry); retry.click(); await tick();
   assert.equal(env.calls.filter(c => c.url === '/image').length, 1);
   assert.equal(env.calls.filter(c => c.url.endsWith('/language')).length, 2);
   assert.equal(upload.disabled, true);
   assert.equal(retry.disabled, false);
   assert.match(env.app.panel.textContent, /Image is already uploaded. Language update failed/);
-  retry.click(); await tick(); await tick();
+  retry.click(); await tick();
   assert.equal(env.calls.filter(c => c.url === '/image').length, 1);
   assert.equal(env.calls.filter(c => c.url.endsWith('/language')).length, 3);
   assert.equal(upload.disabled, true); assert.match(env.app.panel.textContent, /language updated/);
@@ -1295,16 +1349,17 @@ test('expired form or changed media ID blocks submission before POST', async t =
 });
 
 test('source helper requires a current matching request and cannot upload', t => {
-  const id = '11111111-1111-4111-8111-111111111111';
   const url = 'https://www.amazon.com/gp/video/detail/title';
-  const { api, w, stored } = environment(t, fixture('amazon.html'), url + '#tmdb-artwork=' + id);
+  const { api, w, stored, key } = helperPage(t, fixture('amazon.html'), { url, kind: 'poster' });
+  const job = stored.get(key);
+  stored.delete(key);
   let requestCount = 0; w.fetch = () => { requestCount++; }; w.GM_xmlhttpRequest = () => { requestCount++; };
   api.helper(); assert.equal(w.document.body.children.length, 0);
-  stored.set('tmdb-artwork-job:' + id, { id, url, kind: 'poster', state: 'waiting', expires: Date.now() + 60000 });
+  stored.set(key, job);
   api.helper(); const host = w.document.body.lastElementChild;
   host.shadowRoot.querySelector('button').click();
-  assert.equal(stored.get('tmdb-artwork-job:' + id).state, 'ready');
-  assert.equal(stored.get('tmdb-artwork-job:' + id).assets.length, 1);
+  assert.equal(stored.get(key).state, 'ready');
+  assert.equal(stored.get(key).assets.length, 1);
   assert.equal(requestCount, 0);
 });
 
@@ -1321,8 +1376,14 @@ test('real JPEG encoding preserves center crop and chooses larger source without
     queueMicrotask(() => options.onload({ status: 200, response: options.url.includes('SX4096') ? smallInput : input }));
     return { abort() {} };
   };
+  let decodes = 0;
   w.Image = class {
-    async decode() { this.native = await loadImage(Buffer.from(await objectURLs.get(this.src).arrayBuffer())); this.naturalWidth = this.native.width; this.naturalHeight = this.native.height; }
+    async decode() {
+      decodes++;
+      this.native = await loadImage(Buffer.from(await objectURLs.get(this.src).arrayBuffer()));
+      this.naturalWidth = this.native.width;
+      this.naturalHeight = this.native.height;
+    }
   };
   w.HTMLCanvasElement.prototype.getContext = function () {
     const canvas = createCanvas(this.width, this.height); canvases.set(this, canvas);
@@ -1334,7 +1395,9 @@ test('real JPEG encoding preserves center crop and chooses larger source without
     callback(new Blob([canvases.get(this).toBuffer('image/jpeg', Math.round(q * 100))], { type }));
   };
   const config = api.uploadConfig(doc(fixture('movie-poster.html')), 'poster', { type: 'movie' });
-  const result = await api.prepare({ variants: ['https://m.media-amazon.com/test.jpg', 'https://m.media-amazon.com/test._SX4096_FMavif_PQ100_.jpg'] }, config, new w.AbortController().signal);
+  const app = new api.App({});
+  const result = await app.prepare({ variants: api.amazonVariants('https://m.media-amazon.com/test.jpg') }, config, app.newRequest());
+  assert.equal(decodes, 2, 'decode each downloaded variant once');
   const bytes = Buffer.from(await result.blob.arrayBuffer());
   assert.equal(bytes.subarray(0, 3).toString('hex'), 'ffd8ff'); assert.equal(quality, 0.9);
   const image = await loadImage(bytes); assert.equal(image.width, 2000); assert.equal(image.height, 3000);
@@ -1342,8 +1405,9 @@ test('real JPEG encoding preserves center crop and chooses larger source without
   assert.equal(result.original, input);
   assert.equal(result.sourceURL, 'https://m.media-amazon.com/test.jpg');
   assert.equal(objectURLs.size, 0);
-  const direct = await api.prepare({ generic: true, url: 'https://example.test/extensionless', variants: ['https://example.test/extensionless'], blob: input }, config, new w.AbortController().signal,
-    async () => { throw new Error('The winning download must be reused'); });
+  app.cross = async () => { throw new Error('The winning download must be reused'); };
+  const url = 'https://example.test/extensionless';
+  const direct = await app.prepare({ generic: true, url, variants: [url], blob: input }, config, app.newRequest());
   const directBytes = Buffer.from(await direct.blob.arrayBuffer());
   assert.equal(direct.original, input);
   assert.equal(directBytes.subarray(0, 3).toString('hex'), 'ffd8ff');
@@ -1355,7 +1419,7 @@ test('single toolbar entry opens dual artwork actions and exact streaming search
   const toolbar = app.shadow.querySelector('.toolbar');
   assert.deepEqual([...toolbar.querySelectorAll('button')].map(b => b.textContent), ['Fetch artwork', 'Settings']);
   app.target.title = 'Fixture: A Movie';
-  toolbar.querySelector('button').click(); await tick(); await tick();
+  toolbar.querySelector('button').click(); await tick();
   const card = app.results.querySelector('.card');
   assert.deepEqual([...card.querySelectorAll('button')].map(b => b.textContent), ['Fetch background', 'Fetch poster']);
   assert.equal(app.directKind.value, 'backdrop');
@@ -1364,14 +1428,14 @@ test('single toolbar entry opens dual artwork actions and exact streaming search
   const links = app.discovery.querySelectorAll('details a');
   assert.equal(links.length, 1);
   assert.equal(new URL(links[0].href).searchParams.get('q'), `Changed title ${app.target.year} online`);
-  assert.equal(new URL(api.discoveryLinks('Lost', { type: 'tv', year: '2004' })[0][1]).searchParams.get('q'), 'Lost tv show online');
-  assert.equal(new URL(api.discoveryLinks('Unknown', { type: 'movie' })[0][1]).searchParams.get('q'), 'Unknown online');
+  assert.equal(new URL(api.streamingURL('Example Series', { type: 'tv', year: '2004' })).searchParams.get('q'), 'Example Series tv show online');
+  assert.equal(new URL(api.streamingURL('Example Movie', { type: 'movie' })).searchParams.get('q'), 'Example Movie online');
 });
 
 test('Back preserves discovery state, ignores late work, and remains available on form failure', async t => {
   const { app, api, calls } = mockApp(t);
   app.target.title = 'Fixture: A Movie';
-  app.open(); await tick(); await tick();
+  await app.open();
   const results = app.results, status = app.status, before = results.textContent;
   app.panel.querySelector('[aria-label="Search title"]').value = 'Kept query';
   app.panel.querySelector('[aria-label="Image or webpage URL"]').value = 'https://example.test/kept';
@@ -1390,39 +1454,36 @@ test('Back preserves discovery state, ignores late work, and remains available o
   assert.equal(app.directKind.value, 'poster');
   release(fixture('apple.html')); await pending;
   assert.equal(results.textContent, before); assert.equal(calls.filter(c => c.body).length, 0);
-  assert.equal(app.cache.get('provider:' + selected.sources[0].url), undefined);
+  let reads = 0;
+  app.cross = async () => { reads++; return fixture('apple.html'); };
+  await app.fetchTitle(selected, 'poster');
+  assert.equal(reads, 1, 'a cancelled provider response must not be cached');
+  app.back();
   app.request = async () => { throw new Error('Sign in first'); };
   await app.fetchTitle(selected, 'poster'); assert.match(app.status.textContent, /Sign in first/);
   app.back(); assert.equal(app.results, results);
 });
 
 test('Back after upload allows another kind and cached provider artwork uses fresh TMDB forms', async t => {
-  const { app, api, calls, doc } = mockApp(t);
   let reads = 0, releaseUpload;
-  const originalRequest = app.request;
-  app.request = async (url, options) => {
-    if (url === '/image') { await new Promise(resolve => { releaseUpload = resolve; }); }
-    return originalRequest(url, options);
-  };
-  const formKinds = [];
-  app.config = async (_signal, kind = app.kind) => {
-    formKinds.push(kind);
-    const config = api.uploadConfig(doc(fixture('movie-poster.html')), 'poster', app.target);
-    return { ...config, kind, ratioWidth: kind === 'poster' ? 2 : 16, ratioHeight: kind === 'poster' ? 3 : 9 };
-  };
+  const { app, api, calls } = mockApp(t, async url => {
+    if (url === '/image') await new Promise(resolve => { releaseUpload = resolve; });
+  });
   app.cross = async () => { reads++; return fixture('apple.html'); };
   const selected = { sources: [api.manualSource('https://tv.apple.com/gb/movie/fixture/umc.cmc.fixturemovieone')] };
   await app.fetchTitle(selected, 'poster');
   const oldBlock = app.results;
-  const upload = [...oldBlock.querySelectorAll('button')].find(b => b.textContent === 'Upload this image');
+  const upload = findButton(oldBlock, 'Upload this image');
   upload.click(); await tick();
   assert.equal(app.backButton.disabled, true);
-  app.back(); assert.equal(app.previewing, true);
-  releaseUpload(); await tick(); await tick();
+  app.back(); assert.equal(oldBlock.isConnected, true);
+  releaseUpload(); await tick();
   assert.equal(app.backButton.disabled, false);
   assert.match(oldBlock.textContent, /Uploaded/);
   app.back(); await app.fetchTitle(selected, 'backdrop');
-  assert.equal(reads, 1); assert.deepEqual(formKinds, ['poster', 'poster', 'backdrop']);
+  assert.equal(reads, 1);
+  assert.deepEqual(calls.filter(call => call.url.endsWith('/upload')).map(call => call.url),
+    ['posters', 'posters', 'backdrops'].map(kind => `${app.target.path}/images/${kind}/upload`));
   assert.equal(app.results.querySelector('[aria-label="Language"]').value, 'xx-XX');
   upload.click(); await tick(); assert.equal(calls.filter(c => c.url === '/image').length, 1);
 });
@@ -1436,7 +1497,7 @@ test('manual Google adds cards beside JustWatch and deduplicates concurrent and 
     if (url.includes('google.com')) return fixture('google.html');
     return fixture('apple-unavailable.html');
   };
-  app.open(); await tick(); await tick();
+  await app.open();
   const first = app.results.firstElementChild;
   assert.equal(app.results.querySelector('.google-section'), null);
   await Promise.all([app.manualGoogle('Example'), app.manualGoogle('Example')]);
@@ -1462,7 +1523,7 @@ test('cache shares results across app instances, isolates query/region keys, exp
   await app.cached('query:one', app.controller.signal, async () => ++reads);
   await app.cached('query:two', app.controller.signal, async () => ++reads); assert.equal(reads, 6);
   stored.set('direct-sources:movie:1', ['https://example.test/image']);
-  second.settings(); [...second.panel.querySelectorAll('button')].find(b => b.textContent === 'Clear cache').click();
+  second.settings(); findButton(second.panel, 'Clear cache').click();
   assert.ok(stored.has('regions')); assert.ok(stored.has('direct-sources:movie:1'));
   assert.equal([...stored.keys()].filter(k => k.startsWith('tmdb-artwork-cache:')).length, 0);
 });
@@ -1487,13 +1548,22 @@ test('cache limits, failed/cancelled requests and unavailable storage preserve u
   assert.ok(stored.size > 0);
 });
 
-test('blob cache expires and evicts without retaining oversized images', t => {
-  const { api, w } = environment(t); const cache = new api.Cache(); let now = 0; w.Date.now = () => now;
+test('image cache expires and evicts dimensions with their source bytes', t => {
+  const { api, w } = environment(t);
+  const cache = new api.Cache();
+  let now = 0;
+  w.Date.now = () => now;
   const blob = { size: 30 * 1024 * 1024 };
-  cache.setBlob('one', blob); cache.setBlob('two', blob);
-  assert.equal(cache.getBlob('one'), undefined); assert.equal(cache.getBlob('two'), blob);
-  cache.setBlob('huge', { size: 51 * 1024 * 1024 }); assert.equal(cache.getBlob('huge'), undefined);
-  now = 15 * 60 * 1000; assert.equal(cache.getBlob('two'), undefined);
+  const dimensions = { width: 1000, height: 1500 };
+  cache.setImage('one', blob, dimensions);
+  cache.setImage('two', blob, dimensions);
+  assert.equal(cache.getImage('one'), undefined);
+  assert.equal(cache.getImage('two').blob, blob);
+  assert.equal(cache.getImage('two').width, dimensions.width);
+  cache.setImage('huge', { size: 51 * 1024 * 1024 }, dimensions);
+  assert.equal(cache.getImage('huge'), undefined);
+  now = 15 * 60 * 1000;
+  assert.equal(cache.getImage('two'), undefined);
 });
 
 test('detailed cross-origin responses preserve MIME and redirected URL without changing old callers', async t => {
@@ -1536,7 +1606,7 @@ function genericApp(t) {
   sizes.set('https://example.test/b.jpg', { width: 2000, height: 3000 });
   sizes.set('https://example.test/wide.jpg', { width: 3840, height: 2160 });
   sizes.set('https://example.test/square.jpg', { width: 6000, height: 6000 });
-  return { ...env, reads, sizes, pageURL, source: env.api.manualSource(pageURL), config: { kind: 'poster', ratioWidth: 2, ratioHeight: 3, minWidth: 500, minHeight: 750, maxWidth: 2000, maxHeight: 3000 } };
+  return { ...env, reads, sizes, pageURL, source: env.api.manualSource(pageURL), config: env.posterConfig };
 }
 
 test('generic selection measures actual size, filters orientation, caches candidates and reuses the winning blob', async t => {
@@ -1551,7 +1621,7 @@ test('generic selection measures actual size, filters orientation, caches candid
   assert.equal(background[0].url, 'https://example.test/wide.jpg');
   assert.equal(reads.length, before + 1); // Only the failed candidate is retried.
   assert.equal(reads.filter(url => url === source.url).length, 1);
-  assert.equal(app.cache.get('dimensions:https://example.test/a.jpg').width, 1000);
+  assert.equal(app.cache.getImage('https://example.test/a.jpg').width, 1000);
   assert.equal(stored.get(entry).expires, expiry);
 });
 
@@ -1599,7 +1669,7 @@ test('returning from preview retries interrupted Google work without duplicate o
   app.cross = async url => url.includes('justwatch') ? '{}' : url.includes('google.com') ? fixture('google.html') : new Promise(resolve => pending.push(resolve));
   const searching = app.search('Example'); await tick();
   assert.equal(app.results.querySelectorAll('.google-card').length, 2);
-  const provider = api.manualSource('https://www.kanopy.com/en/product/justwatch-990000003');
+  const provider = api.manualSource(kanopyURL);
   app.config = async () => { throw new Error('No session'); };
   await app.fetchTitle({ sources: [provider] }, 'poster'); app.back();
   assert.match(app.results.textContent, /Search paused/);
@@ -1613,8 +1683,7 @@ test('returning from preview retries interrupted Google work without duplicate o
 });
 
 test('retrying an expired Google section closes any remaining old helpers', async t => {
-  const { app, w } = mockApp(t); const tabs = [];
-  w.GM_openInTab = () => { const tab = { closed: false, close() { this.closed = true; } }; tabs.push(tab); return tab; };
+  const { app, tabs } = mockApp(t);
   app.cross = async () => '{}'; await app.search('Example');
   const section = app.results.querySelector('.google-section');
   section.dataset.interrupted = 'true';
@@ -1625,7 +1694,7 @@ test('retrying an expired Google section closes any remaining old helpers', asyn
 });
 
 test('Back cancels JPEG preparation and provider helpers, with no stale previews or upload controls', async t => {
-  const { app, api, objectURLs, w } = mockApp(t); let release;
+  const { app, api, objectURLs, w, tabs, listeners } = mockApp(t); let release;
   const selected = { sources: [api.manualSource('https://tv.apple.com/gb/movie/fixture/umc.cmc.fixturemovieone')] };
   app.cross = async () => fixture('apple.html');
   app.prepare = () => new Promise(resolve => { release = resolve; });
@@ -1635,23 +1704,23 @@ test('Back cancels JPEG preparation and provider helpers, with no stale previews
   await pending;
   assert.equal(objectURLs.size, 0); assert.equal(app.results.querySelectorAll('img').length, 0);
   app.cache.clear(); app.cross = async () => { throw new Error('Provider challenge'); };
-  let closed = false; w.GM_openInTab = () => ({ close() { closed = true; } });
   await app.fetchTitle(selected, 'poster');
-  [...app.results.querySelectorAll('button')].find(b => b.textContent === 'Open source tab').click();
-  app.back(); assert.equal(closed, true); assert.equal(app.jobs.length, 0);
+  findButton(app.results, 'Open source tab').click();
+  app.back(); assert.equal(tabs[0].closed, true); assert.equal(listeners.size, 0);
 });
 
-test('cached dimensions cannot make an unavailable image beat a downloadable candidate', async t => {
+test('a cached page skips images that become unavailable after eviction', async t => {
   const { app, source, config, sizes } = genericApp(t);
   await app.genericAssets(source, config, app.controller.signal);
-  app.cache.blobs.clear(); sizes.delete('https://example.test/b.jpg');
+  app.cache.images.clear(); sizes.delete('https://example.test/b.jpg');
   const assets = await app.genericAssets(source, config, app.controller.signal);
   assert.equal(assets[0].url, 'https://example.test/a.jpg');
 });
 
 test('upload retains its preview kind even if the next selection changes', async t => {
   const env = mockApp(t); const upload = await addPreview(env);
-  env.app.kind = 'backdrop'; upload.click(); await tick(); await tick();
+  env.app.directKind.value = 'backdrop';
+  upload.click(); await tick();
   assert.ok(env.calls.some(c => c.url.endsWith('/posters/upload')));
   assert.ok(!env.calls.some(c => c.url.endsWith('/backdrops/upload')));
   assert.equal(env.calls.filter(c => c.url === '/image').length, 1);

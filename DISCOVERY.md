@@ -21,6 +21,10 @@ Google searches, and pasted URLs; results require selection and preview.
   size/crop parameters to recover native backgrounds and `twitter:image` portraits;
   reject the wrong orientation. Legacy redirects may require **Open source tab**;
   authenticated app shells may require a public entity link or direct image URL.
+- **Netflix** uses public title pages and prefers the full billboard over the
+  cropped banner. Only a portrait attached to the requested title can supply a
+  poster. Recommendation thumbnails are ignored. For multi-season series, the
+  latest season's year is omitted from title matching.
 
 Generic webpages use static HTML images and metadata, without executing scripts
 or crawling linked pages. Google pages needing JavaScript use temporary helper

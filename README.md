@@ -1,7 +1,7 @@
 # artwork-fetcher
 
 A Tampermonkey userscript for finding and previewing TMDB backgrounds and posters
-from Amazon/Prime Video, Apple TV, Kanopy, Disney+, or a pasted image/webpage URL.
+from Amazon/Prime Video, Apple TV, Kanopy, Disney+, Netflix, or a pasted image/webpage URL.
 Supports movies and whole TV series. No API key or backend required.
 
 ## Install
@@ -19,6 +19,8 @@ Supports movies and whole TV series. No API key or backend required.
   exists. **Search Google** runs it manually. **Settings** selects JustWatch regions.
 - Paste an image or webpage URL and choose **Fetch from URL**. Generic webpages use
   static HTML; if JavaScript is required, paste a direct image URL.
+- For Netflix, use a public `/title/` link. Regional links such as `/de-en/title/`
+  work too. Some pages only provide a background.
 - If fetching is blocked, use **Open source tab**, resolve the challenge, and click
   **Send artwork to TMDB**. Google consent/challenges use **Open Google to resolve**.
 - Click **Adjust crop** at the bottom right of the image. Drag a corner to resize

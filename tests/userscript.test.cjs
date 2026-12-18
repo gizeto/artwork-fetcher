@@ -7,6 +7,7 @@ const { createCanvas, loadImage } = require('@napi-rs/canvas');
 const source = fs.readFileSync(path.join(__dirname, '../artwork-fetcher.user.js'), 'utf8');
 const fixture = name => fs.readFileSync(path.join(__dirname, 'fixtures', name), 'utf8');
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const googleQueryCount = 4;
 
 function environment(t, html = '', url = 'https://www.themoviedb.org/movie/990000001-example-movie-four') {
   const dom = new JSDOM(html, { url, runScripts: 'outside-only' });
@@ -271,6 +272,82 @@ test('Disney+ extracts native current-title artwork and metadata without logos, 
   assert.equal(api.disneyArtwork(page, 'poster', disneyURL).length, 0);
   social.content = 'https://m.media-amazon.com/wrong.jpg'; script.textContent = JSON.stringify(data);
   assert.equal(api.disneyArtwork(page, 'poster', disneyURL).length, 0);
+});
+
+const netflixURL = 'https://www.netflix.com/de-en/title/990000004';
+const netflixCDN = 'https://occ-0-1.1.nflxso.net/dnm/api/v6/images/';
+
+test('Netflix recognizes localized title links and groups duplicate JustWatch and Google results', t => {
+  const { api, doc } = environment(t);
+  const direct = api.manualSource(netflixURL + '?source=tracking#share');
+  assert.equal(direct.provider, 'Netflix'); assert.equal(direct.url, netflixURL);
+  assert.equal(api.manualSource('https://netflix.com/pl/title/990000004/').provider, 'Netflix');
+  assert.equal(api.provider(netflixURL.replace('netflix.com', 'netflix.com.evil.test')), null);
+  for (const path of ['/browse', '/watch/990000004', '/title/invalid', '/title/990000004/extra']) {
+    assert.equal(api.manualSource('https://www.netflix.com' + path).generic, true);
+  }
+  const data = JSON.parse(fixture('justwatch.json'));
+  const [movie] = api.searchResults([{ country: 'GB', data }], { type: 'movie', title: 'Fixture Drama' });
+  const offers = movie.sources.filter(source => source.provider === 'Netflix');
+  assert.equal(offers.length, 1); assert.equal(offers[0].url, 'https://www.netflix.com/title/990000004');
+  const google = doc(`<a href="${netflixURL}"><h3>Watch Example | Netflix Official Site</h3></a>
+    <a href="${offers[0].url}">Duplicate</a><a href="${netflixURL.replace('/title/', '/watch/')}">Playback</a>`);
+  const titles = api.googleResults(google, 'movie');
+  assert.equal(titles.length, 1); assert.equal(titles[0].title, 'Example');
+  assert.equal(new URL(api.googleQueries('Example')[3]).searchParams.get('q'), 'Example netflix');
+});
+
+test('Netflix prefers the full billboard, preserves its signed URL and excludes other titles', t => {
+  const { api, doc } = environment(t); const page = doc(fixture('netflix.html'));
+  const url = netflixURL.replace('/de-en/', '/');
+  const assets = api.extract(page, url, 'backdrop');
+  assert.equal(assets.length, 1); assert.equal(assets[0].orientation, 'landscape');
+  assert.equal(assets[0].url, netflixCDN + 'full.jpg?r=abc');
+  assert.deepEqual({ ...api.providerMetadata(page, url) }, { title: 'Fixture Drama', year: '2005', type: 'Movie' });
+  assert.throws(() => api.extract(page, url, 'poster'), /Netflix has no poster/);
+  page.querySelector('script[type="application/ld+json"]').textContent = '{"@type":"Movie","name":"Unrelated Movie"}';
+  assert.throws(() => api.extract(page, url + '1', 'backdrop'), /No title artwork/);
+  assert.throws(() => api.providerMetadata(page, url + '1'), /unavailable/);
+  page.querySelector('meta[property="og:url"]').remove();
+  assert.throws(() => api.extract(page, url + '1', 'backdrop'), /No title artwork/);
+  assert.throws(() => api.providerMetadata(page, url + '1'), /unavailable/);
+});
+
+test('partial Netflix responses keep the matching video and billboard', t => {
+  const { api, doc } = environment(t);
+  const page = doc(fixture('netflix.html').replace('"query":', '"missing":null,"query":')
+    .replace('"nodes":[', '"nodes":[null,').replace('"videos":[', '"videos":[null,'));
+  assert.equal(api.extract(page, netflixURL, 'backdrop')[0].url, netflixCDN + 'full.jpg?r=abc');
+  assert.equal(api.providerMetadata(page, netflixURL).year, '2005');
+});
+
+test('Netflix accepts a title portrait and avoids treating a later season year as the premiere', async t => {
+  const { api, doc, w } = environment(t);
+  const page = doc(fixture('netflix.html').replace('"type":"Movie"', '"type":"Show"').replace('"similarVideos":', `
+    "seasons":{"edges":[{},{}]},
+    "boxshot600":{"width":600,"height":840,"url":"${netflixCDN}poster.jpg"},
+    "similarVideos":`));
+  const metadata = api.providerMetadata(page, netflixURL);
+  assert.equal(metadata.type, 'TV series'); assert.equal(metadata.year, '');
+  const [poster] = api.extract(page, netflixURL, 'poster');
+  assert.equal(poster.url, netflixCDN + 'poster.jpg'); assert.equal(poster.orientation, 'portrait');
+  w.Image = class { async decode() { this.naturalWidth = 1920; this.naturalHeight = 1080; } };
+  await assert.rejects(api.prepare(poster, {}, new w.AbortController().signal, async () => new w.Blob(['image'])), /requested orientation/);
+});
+
+test('Netflix falls back to matching public artwork and rejects untrusted or unrelated images', t => {
+  const { api, doc, w } = environment(t);
+  const page = doc(fixture('netflix.html').replace('"small":', '"missing":'));
+  assert.equal(api.extract(page, netflixURL, 'backdrop')[0].url, netflixCDN + 'cropped.jpg');
+  page.querySelector('script:not([type])').textContent = 'netflix.reactContext = {models: window.executed = true};';
+  assert.equal(api.extract(page, netflixURL, 'backdrop')[0].url, netflixCDN + 'social.jpg?r=abc');
+  assert.equal(w.executed, undefined);
+  for (const url of [netflixCDN.replace('https:', 'http:'), netflixCDN.replace('.net/', '.net.evil.test/'),
+    'https://m.media-amazon.com/', 'https://occ-0-1.1.nflxso.net/other/']) {
+    page.querySelector('meta[property="og:image"]').content = url + 'wrong.jpg';
+    assert.throws(() => api.extract(page, netflixURL, 'backdrop'), /No title artwork/);
+  }
+  assert.throws(() => api.extract(doc('<p>Sign in</p>'), netflixURL, 'backdrop'), /No title artwork/);
 });
 
 test('direct URLs preserve provider handlers and accept arbitrary web sources', t => {
@@ -846,6 +923,28 @@ test('Disney+ rejects a landscape social asset as a poster and releases its deco
   assert.equal(objectURLs.size, 0);
 });
 
+test('Netflix caches an anonymous background even when the poster is missing and keeps helpers bound to the title', async t => {
+  const { api, app, calls } = mockApp(t, url => url.includes('/backdrops/upload') ?
+    fixture('tv-backdrop.html').replace('TvSeries', 'Movie') : undefined);
+  const reads = [], title = { sources: [api.manualSource(netflixURL)] };
+  app.cross = async (url, options) => { reads.push([url, options.anonymous]); return fixture('netflix.html'); };
+  await app.fetchTitle(title, 'poster');
+  assert.match(app.results.textContent, /Netflix has no poster/); assert.equal(app.results.querySelector('img'), null);
+  await app.fetchTitle(title, 'backdrop');
+  assert.equal(app.results.querySelector('img').alt, 'Fixture Drama');
+  assert.deepEqual(reads, [[netflixURL, true]]); assert.ok(calls.every(call => !call.body));
+
+  const id = '11111111-1111-4111-8111-111111111111', key = 'tmdb-artwork-job:' + id;
+  for (const [url, expected] of [[netflixURL.replace('/de-en/', '/'), 'ready'], [netflixURL + '1', 'waiting']]) {
+    const helper = environment(t, fixture('netflix.html'), netflixURL + '#tmdb-artwork=' + id);
+    helper.stored.set(key, { id, url, kind: 'backdrop', state: 'waiting', expires: Date.now() + 60000 });
+    helper.api.start(); helper.w.document.body.lastElementChild.shadowRoot.querySelector('button').click();
+    const result = helper.stored.get(key);
+    assert.equal(result.state, expected);
+    if (expected === 'ready') assert.equal(result.assets[0].url, netflixCDN + 'full.jpg?r=abc');
+  }
+});
+
 test('direct URL UI fetches and remembers a source even if JustWatch returns nothing', async t => {
   const env = mockApp(t); const { app, stored, calls } = env;
   app.cross = async url => url.includes('justwatch') ? '{"data":{"searchTitles":{"edges":[]}}}' : fixture('apple-unavailable.html');
@@ -1022,7 +1121,7 @@ test('Google fallback handles empty or unrelated JustWatch matches and requires 
   jw = fixture('justwatch.json');
   app.cache.clear();
   await app.search('Example, I Love You');
-  assert.equal(reads.filter(url => url.includes('google.com')).length, 6);
+  assert.equal(reads.filter(url => url.includes('google.com')).length, 2 * googleQueryCount);
   const apple = [...app.results.querySelectorAll('.google-card')].find(card => card.querySelector('.google-meta')?.textContent.includes('Apple TV'));
   [...apple.querySelectorAll('button')].find(b => b.textContent === 'Fetch poster').click(); await tick(); await tick();
   assert.equal(app.results.querySelectorAll('img').length, 1);
@@ -1039,7 +1138,7 @@ test('an exact usable JustWatch match skips Google; missing offers triggers it',
   await app.search('Fixture: A Movie'); assert.equal(searches, 0);
   for (const { node } of data.data.searchTitles.edges) node.offers = [];
   app.cache.clear();
-  await app.search('Fixture: A Movie'); assert.equal(searches, 3);
+  await app.search('Fixture: A Movie'); assert.equal(searches, googleQueryCount);
   assert.match(app.results.textContent, /Searching in a background tab/);
 });
 
@@ -1069,15 +1168,17 @@ test('Google background exchange is automatic, request-specific, closes tabs, an
   };
   w.GM_addValueChangeListener = (key, callback) => { listeners.set(key, callback); return listeners.size; };
   app.cross = async () => '{}'; await app.search('Example, I Love You');
-  assert.equal(app.jobs.length, 3); assert.equal(tabs.length, 3); assert.ok(tabs.every(tab => !tab.options.active));
+  assert.equal(app.jobs.length, googleQueryCount); assert.equal(tabs.length, googleQueryCount);
+  assert.ok(tabs.every(tab => !tab.options.active));
   const opened = tabs[0].url;
   const key = [...stored.keys()].find(k => k.startsWith('tmdb-artwork-job:'));
-  const helper = environment(t, fixture('google.html'), opened);
+  const helper = environment(t, fixture('google.html') + '<a href="https://www.netflix.com/title/990000004">Example | Netflix</a>', opened);
   helper.stored.set(key, stored.get(key)); helper.api.start();
   const result = helper.stored.get(key);
-  assert.equal(result.state, 'ready'); assert.equal(result.titles.length, 2); assert.equal(result.assets, undefined);
+  assert.equal(result.state, 'ready'); assert.equal(result.titles.length, 3); assert.equal(result.assets, undefined);
   await listeners.get(key)(key, null, result);
   assert.match(app.results.textContent, /Example, I Love You/);
+  assert.ok(app.results.querySelector('.google-card a[href="https://www.netflix.com/title/990000004"]'));
   assert.equal(tabs[0].closed, true);
   assert.equal(calls.length, 0);
   const expired = environment(t, fixture('google.html'), opened);
@@ -1118,10 +1219,10 @@ test('Google attention recovery opens only on request, and pending background ta
   assert.ok(tabs.every(tab => !tab.options.active));
   timers.find(timer => timer.delay === 20000).fn();
   const recover = [...app.results.querySelectorAll('button')].find(b => b.textContent === 'Open Google to resolve');
-  assert.ok(recover); recover.click(); assert.equal(tabs[0].closed, true); assert.equal(tabs[3].options.active, true);
+  assert.ok(recover); recover.click(); assert.equal(tabs[0].closed, true); assert.equal(tabs.at(-1).options.active, true);
   timers.filter(timer => timer.delay === 600000).forEach(timer => timer.fn());
   assert.ok(tabs.every(tab => tab.closed)); assert.equal(stored.size, 0);
-  recover.click(); assert.equal(tabs.length, 4); assert.equal(calls.length, 0);
+  recover.click(); assert.equal(tabs.length, googleQueryCount + 1); assert.equal(calls.length, 0);
 });
 
 test('exact-match highlighting requires the TMDB title and known year; popup uses an accessible corner close', async t => {
@@ -1343,7 +1444,7 @@ test('manual Google adds cards beside JustWatch and deduplicates concurrent and 
   assert.equal(app.results.firstElementChild, first);
   assert.equal(app.results.querySelectorAll('.google-section').length, 1);
   assert.equal(app.results.querySelectorAll('.google-card').length, 2);
-  assert.equal(reads.filter(url => url.includes('google.com')).length, 3);
+  assert.equal(reads.filter(url => url.includes('google.com')).length, googleQueryCount);
 });
 
 test('cache shares results across app instances, isolates query/region keys, expires and clears without deleting preferences', async t => {
@@ -1518,7 +1619,7 @@ test('retrying an expired Google section closes any remaining old helpers', asyn
   const section = app.results.querySelector('.google-section');
   section.dataset.interrupted = 'true';
   await app.manualGoogle('Example');
-  assert.equal(tabs.length, 6); assert.ok(tabs.slice(0, 3).every(tab => tab.closed));
+  assert.equal(tabs.length, 2 * googleQueryCount); assert.ok(tabs.slice(0, googleQueryCount).every(tab => tab.closed));
   assert.equal(app.results.querySelectorAll('.google-section').length, 1);
   app.cleanup(); assert.ok(tabs.every(tab => tab.closed));
 });

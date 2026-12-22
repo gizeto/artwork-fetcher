@@ -471,20 +471,35 @@ test('direct URLs preserve provider handlers and accept arbitrary web sources', 
   assert.equal(api.manualSource('https://www.kanopy.com/en/product/justwatch-990000003,').provider, 'Kanopy');
 });
 
-test('all captured TMDB upload forms provide tokens, media types and image limits', t => {
+test('TMDB upload forms provide crop limits via JSON criteria or legacy attributes', t => {
   const { api, doc } = environment(t);
-  for (const [name, type, kind, max] of [
-    ['movie-poster', 'movie', 'poster', 2000], ['tv-poster', 'tv', 'poster', 2000], ['tv-backdrop', 'tv', 'backdrop', 3840],
+  for (const [name, type, kind] of [
+    ['movie-poster', 'movie', 'poster'], ['tv-poster', 'tv', 'poster'], ['tv-backdrop', 'tv', 'backdrop'],
   ]) {
     const c = api.uploadConfig(doc(fixture(name + '.html')), kind, { type });
-    assert.equal(c.token, 'fixture-token'); assert.equal(c.maxWidth, max);
+    assert.equal(c.token, 'fixture-token');
     assert.equal(c.mediaType, type === 'tv' ? 'TvSeries' : 'Movie');
+    assert.deepEqual([c.ratioWidth, c.ratioHeight, c.minWidth, c.minHeight, c.maxWidth, c.maxHeight],
+      kind === 'poster' ? [2, 3, 500, 750, 2000, 3000] : [16, 9, 1280, 720, 3840, 2160]);
   }
+});
+
+test('rejects unexpected TMDB forms and malformed or incomplete crop settings', t => {
+  const { api, doc } = environment(t);
   assert.throws(() => api.uploadConfig(doc('<p>Sign in</p>'), 'poster', { type: 'movie' }), /Sign in/);
   assert.throws(() => api.uploadConfig(doc(fixture('tv-poster.html')), 'poster', { type: 'movie' }), /unexpected/);
   const incomplete = doc(fixture('movie-poster.html'));
   incomplete.querySelector('.image_cropper').removeAttribute('data-aspect-ratio');
   assert.throws(() => api.uploadConfig(incomplete, 'poster', { type: 'movie' }), /missing required settings/);
+  const form = doc(fixture('tv-poster.html'));
+  const settings = form.querySelector('.image_cropper').dataset;
+  const criteria = JSON.parse(settings.criteria);
+  settings.criteria = '{';
+  assert.throws(() => api.uploadConfig(form, 'poster', { type: 'tv' }), /invalid crop criteria/);
+  for (const change of [{ aspect_ratio: 2 }, { aspect_ratio: '2/3/4' }, { min_crop_width: 0 }, { max_crop_height: undefined }]) {
+    settings.criteria = JSON.stringify({ ...criteria, ...change });
+    assert.throws(() => api.uploadConfig(form, 'poster', { type: 'tv' }), /missing required settings/);
+  }
 });
 
 test('center cropping respects maximum size, exact ratio and no upscaling', t => {
@@ -1444,6 +1459,18 @@ test('expired form or changed media ID blocks submission before POST', async t =
   const upload = await addPreview(env); upload.click(); await tick();
   assert.equal(env.calls.filter(c => c.url === '/image').length, 0);
   assert.match(env.app.panel.textContent, /settings changed/);
+});
+
+test('a lower limit in refreshed TMDB crop criteria blocks uploading an oversized preview', async t => {
+  let form = fixture('tv-poster.html').replace('TvSeries', 'Movie');
+  const { app, api, calls } = mockApp(t, url => url.endsWith('/posters/upload') ? form : undefined);
+  app.cross = async () => fixture('disney.html');
+  await app.fetchTitle({ sources: [api.manualSource(disneyURL)] }, 'poster');
+  assert.equal(app.results.querySelector('img').width, 2000);
+  form = form.replace('2000', '1600').replace('3000', '2400');
+  findButton(app.results, 'Upload this image').click(); await tick();
+  assert.match(app.results.textContent, /settings changed/);
+  assert.equal(calls.filter(c => c.body).length, 0);
 });
 
 test('source helper requires a current matching request and cannot upload', t => {

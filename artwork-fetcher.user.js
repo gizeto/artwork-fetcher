@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TMDB Artwork Fetcher
 // @namespace    https://github.com/gizeto/artwork-fetcher
-// @version      1.11.0
+// @version      1.11.1
 // @author       gizeto
 // @homepageURL  https://github.com/gizeto/artwork-fetcher
 // @supportURL   https://github.com/gizeto/artwork-fetcher/issues
@@ -672,6 +672,19 @@
       reader.onerror = () => reject(new Error('Cannot read page response.')); reader.readAsText(blob);
     });
   }
+  function cropCriteria(settings) {
+    if (settings.criteria !== undefined) {
+      try { return JSON.parse(settings.criteria); }
+      catch (_) { throw new Error('TMDB upload form has invalid crop criteria.'); }
+    }
+    return {
+      aspect_ratio: settings.aspectRatio,
+      min_crop_width: Number(settings.minCropWidth),
+      min_crop_height: Number(settings.minCropHeight),
+      max_crop_width: Number(settings.maxCropWidth),
+      max_crop_height: Number(settings.maxCropHeight),
+    };
+  }
   function uploadConfig(doc, kind, target) {
     const cropper = doc.querySelector('.image_cropper');
     if (!cropper) throw new Error('TMDB upload form unavailable. Sign in to TMDB and try again.');
@@ -680,21 +693,23 @@
     if (settings.imageKind !== kind || settings.mediaType !== mediaType) {
       throw new Error('TMDB returned an unexpected upload form.');
     }
-    const [ratioWidth, ratioHeight] = (settings.aspectRatio || '').split('/').map(Number);
+    const criteria = cropCriteria(settings);
+    const ratio = typeof criteria?.aspect_ratio === 'string' ? criteria.aspect_ratio.split('/') : [];
+    const [ratioWidth, ratioHeight] = ratio.map(Number);
     const config = {
       mediaId: settings.mediaId,
       mediaType,
       kind,
       token: settings.csrfToken,
-      minWidth: Number(settings.minCropWidth),
-      minHeight: Number(settings.minCropHeight),
-      maxWidth: Number(settings.maxCropWidth),
-      maxHeight: Number(settings.maxCropHeight),
+      minWidth: criteria?.min_crop_width,
+      minHeight: criteria?.min_crop_height,
+      maxWidth: criteria?.max_crop_width,
+      maxHeight: criteria?.max_crop_height,
       ratioWidth,
       ratioHeight,
     };
     const dimensions = [config.minWidth, config.minHeight, config.maxWidth, config.maxHeight, ratioWidth, ratioHeight];
-    if (!config.mediaId || !config.token || dimensions.some(value => !Number.isFinite(value) || value <= 0)) {
+    if (!config.mediaId || !config.token || ratio.length !== 2 || dimensions.some(value => !Number.isFinite(value) || value <= 0)) {
       throw new Error('TMDB upload form is missing required settings.');
     }
     return config;
